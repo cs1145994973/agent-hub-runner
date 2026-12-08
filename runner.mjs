@@ -18,7 +18,7 @@
 // 配对后长期令牌和授权目录存在 ~/.agent-runner/config.json（权限 600）；目录只能由你在本机窗口里选，服务器只能叫你弹窗、定不了目录。
 // （R639 时目录是一台电脑一个、配对时还能 --dir；R640 起换成每个 bot 一个，老配置里的单一 dir 读到直接忽略。）
 // start 在终端前台运行，主动用 WebSocket 连服务器；按 Ctrl-C 立刻断开。没有沙箱。（R666 起有开机自启、npx 用法。）
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -80,10 +80,27 @@ const stamp = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
 const say = (s) => console.log(`[${stamp()}] ${s}`);
 
 // @意图#R636(2026-10-27): 令牌文件权限 600、目录 700
+// @意图-b2mthu(2026-12-07): 改成原子写——先写同目录的临时文件、fsync、再 rename 覆盖。
+// 原来直接 writeFileSync 覆盖：写到一半失败（例如云电脑的数据盘满了）会把原配置截成 0 字节，
+// 之后即使腾出空间也连不上、只能重新配对（2026-12-07 真机 e2e 踩到）。现在失败时原文件逐字不变，临时文件清掉。
 export function saveConfig(cfg, file = configPath()) {
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(file, 0o600);
+  const dir = path.dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}`);
+  try {
+    const fd = openSync(tmp, "w", 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(cfg, null, 2)}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* 临时文件清不掉就算了，原配置没动 */ }
+    throw e;
+  }
 }
 // @意图#R666(2026-10-29): 提示改成现在网页上的位置（输入框下面「我的电脑」那一行），不再说「连接电脑」；配置文件坏了说清楚怎么办
 export function loadConfig(file = configPath()) {
@@ -297,7 +314,6 @@ export const PAIR_ERR = {
   used: "这个配对码已经用过了：回网页点「换一个码」，再复制新命令运行。",
   replaced: "这个配对码已经作废了（网页上换过新码）：请复制网页上最新的那条命令运行。",
   expired: "配对码过期了（5 分钟有效）：回网页点「换一个码」，再复制新命令运行。",
-  device_exists: "这个账号已经连着一台电脑了：先在网页「我的电脑」抽屉最下面「连着的电脑」里点「断开」，再换一个码重新配对。",
   bad_input: "命令不完整：请从网页上原样复制整条命令再运行。",
 };
 const NOT_HUB = (status) => `这个地址不是 agent-hub 服务器（回了 ${status}）：检查命令里 @ 后面的地址，请从网页上原样复制整条命令。`;
@@ -309,7 +325,6 @@ export function explainPairFailure(status, body) {
   if (status >= 500) return `配对失败：服务器出错了（${status}），稍后再试。`;
   if (!body || typeof body !== "object") return `配对失败：${NOT_HUB(status)}`;
   if (status === 410) return `配对失败：${PAIR_ERR.expired}`;
-  if (status === 409) return `配对失败：${PAIR_ERR.device_exists}`;
   if (status === 400) return `配对失败：${PAIR_ERR.bad_code}`;
   return `配对失败（${status}）：${body.error ?? "未知原因"}`;
 }
@@ -580,7 +595,7 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
 // @意图#R640(2026-10-27): hello 报 bot→目录 对照表（bot_dirs），不再报单一 dir
 // @意图#R639(2026-10-27): 没目录也能连上；目录由 createSession 管（网页上选完马上生效），重连时 hello 带当前目录
 // @意图#R636(2026-10-27): 前台运行、心跳、执行工具调用；断线时杀掉正在跑的命令，重连后不重放
-export function startRunner(cfg, { log = say, retryMs = 2000, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), background = process.env.AGENT_RUNNER_LAUNCHD === "1", selfUpdate: selfUpdateFn, resumeGraceMs = RESUME_GRACE_MS } = {}) {
+export function startRunner(cfg, { log = say, retryMs = 2000, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), background = process.env.AGENT_RUNNER_LAUNCHD === "1", autostartVersion = background ? RUNNER_VERSION : null, selfUpdate: selfUpdateFn, resumeGraceMs = RESUME_GRACE_MS } = {}) {
   checkNode();
   let fails = 0;
   const session = createSession(cfg, { log, pickDir, platform, file });
@@ -648,7 +663,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     sock.addEventListener("open", () => {
       connectedAt = Date.now(); lastRecvAt = connectedAt; // R952
       send(sock, { type: "hello", version: PROTOCOL_VERSION, device_id: cfg.device_id, token: cfg.token, bot_dirs: session.botDirs, library_dir: libraryDir(),
-        name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传
+        name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, autostart_version: autostartVersion, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本
       beat = setInterval(() => send(sock, { type: "ping", browser: browserInfo() }), HEARTBEAT_MS);
     });
     sock.addEventListener("message", (ev) => {
@@ -768,6 +783,7 @@ async function autostartOffQuietly(file, deps) {
 // 结束一律退出码 0（Ctrl-C、被网页断开、令牌失效、被顶掉），被断开 / 令牌失效时顺手关掉自启
 // @意图#R663(2026-10-29): 前台跑 start，Ctrl-C 断开（pair --start 和 start 共用）
 async function runStart(prog = progName(), deps = {}) {
+  const say = deps.log ?? ((s) => console.log(`[${stamp()}] ${s}`)); // 测试可注入，避免替换全局 console 影响 test runner 输出
   const file = configPath();
   const background = process.env.AGENT_RUNNER_LAUNCHD === "1";
   if (background && truncateLogIfBig(logFileFor(file))) say("日志超过 5MB，已清空");
@@ -792,7 +808,37 @@ async function runStart(prog = progName(), deps = {}) {
   //   新版拿到锁后在这里把 current 指向自己；旧版来不及换（或被结束）也不会留下一个指向废副本的指针。
   //   只在「自己就在 <home>/bin/<版本>/ 里跑」时校正，npx 缓存、源码目录里跑的不碰（详见 pointCurrentAtSelf）。
   pointCurrentAtSelf({ env: process.env });
-  const r = startRunner(cfg, { file, background });
+  // @意图-zmke5s(2026-11-30): 前台 start 的新版发现自启还指着旧版时，自动把自启切到当前版本并把连接交给后台；
+  //   不能只提示 autostart on，否则用户关终端就断、重启又回旧版。KeepAlive 语义不变。
+  let autostartVersion = background ? RUNNER_VERSION : null;
+  if (!background) {
+    try {
+      const platform = deps.platform ?? process.platform;
+      const readStatus = deps.autostartStatus ?? (platform === "win32" ? autostartStatusWindows : autostartStatus);
+      const st = await readStatus({ configFile: file, env: process.env, launchctl: deps.launchctl, schtasks: deps.schtasks, platform });
+      autostartVersion = st?.version ?? null;
+      if (st?.installed && st.version !== RUNNER_VERSION && (st.version == null || newerVersion(RUNNER_VERSION, st.version))) {
+        say(`开机自启还指着旧版本 ${st.version ?? "（版本未知）"}，先把自启更新到 ${RUNNER_VERSION}…`);
+        // 先放锁：autostart on 会 bootout/bootstrap，新后台进程要拿锁；当前进程等它接上后再退出。
+        lock.release();
+        try {
+          await turnAutostartOn(file, prog, deps);
+          return;
+        } catch (e) {
+          console.error(`开机自启自动更新失败：${e instanceof Error ? e.message : String(e)}`);
+          const again = takeLock(file);
+          if (!again.ok) { console.log(`后台已经接管（进程 ${again.pid}），这个窗口可以关了。`); return; }
+          lock = again;
+        }
+      } else if (st?.installed && st.version && newerVersion(st.version, RUNNER_VERSION)) {
+        say(`开机自启已经指向更新的版本 ${st.version}，这次不降级，继续前台跑。`);
+      }
+    } catch (e) {
+      console.error(`读取开机自启状态失败（不影响这次启动）：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  const start = deps.startRunner ?? startRunner; // 测试可注入，用来断言自动切后没有回退到前台连接
+  const r = start(cfg, { file, background, autostartVersion });
   const quit = () => { r.stop(); lock.release(); setTimeout(() => process.exit(0), 100); };
   process.on("SIGINT", quit);
   process.on("SIGTERM", quit);
@@ -955,6 +1001,7 @@ export function pointCurrentAtSelf({ version = RUNNER_VERSION, env = process.env
 // @意图#R725(2026-11-03): Windows 走计划任务（autostartOnWindows），Mac 走 launchd。提示里的「这台 Mac」按平台写。
 // @意图#R732(2026-11-04): 不管拿着锁的是终端里的还是开机自启起的（包括别的标签起的旧版本），一律先停掉；装好后等新版本真的拿到锁才报「已设开机自启」，没接上就说清楚、给日志位置
 async function turnAutostartOn(file, prog, deps = {}) {
+  const say = deps.log ?? ((s) => console.log(`[${stamp()}] ${s}`)); // 测试可注入，避免替换全局 console 影响 test runner 输出
   await stopHolder(file);
   const platform = deps.platform ?? process.platform;
   const r = platform === "win32"
@@ -963,10 +1010,10 @@ async function turnAutostartOn(file, prog, deps = {}) {
   const where = platform === "win32" ? "这台电脑" : "这台 Mac";
   const got = await (deps.waitNewHolder ?? waitNewHolder)(file, { version: RUNNER_VERSION });
   if (!got) {
-    console.log(`开机自启已经装好（${RUNNER_VERSION}），但等了 10 秒后台还没连上。可以看日志找原因：${r.log}\n过一会儿可以再运行一次：${prog} autostart on`);
+    say(`开机自启已经装好（${RUNNER_VERSION}），但等了 10 秒后台还没连上。可以看日志找原因：${r.log}\n过一会儿可以再运行一次：${prog} autostart on`);
     return r;
   }
-  console.log(`已设开机自启：以后登录${where}会自动连上，不用开终端。现在已经在后台连着，可以关掉这个终端窗口了。\n日志：${r.log}\n关掉开机自启：${prog} autostart off`);
+  say(`已设开机自启：以后登录${where}会自动连上，不用开终端。现在已经在后台连着，可以关掉这个终端窗口了。\n日志：${r.log}\n关掉开机自启：${prog} autostart off`);
   return r;
 }
 

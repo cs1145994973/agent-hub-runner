@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createOfficial } from "../official.mjs";
-import { isManualProvider, isPrivateIp, prepareManual } from "../manual.mjs";
+import { isLocalAllowedIp, isManualProvider, isPrivateIp, prepareManual } from "../manual.mjs";
 
 const NOW = 1_800_000_000_000;
 const SYS = { platform: "darwin", arch: "arm64", release: "24.1.0", node: "v22.9.0" };
@@ -143,4 +143,68 @@ test("M8 isPrivateIp：内网/本机/保留判 true，公网判 false，fake-ip 
   for (const ip of ["93.184.216.34", "8.8.8.8", "198.18.0.5", "2606:4700:4700::1111"]) {
     assert.equal(isPrivateIp(ip), false, `${ip} 应判公网/不拦`);
   }
+});
+
+// @意图-7rdmbt(2026-12-06): 本地模型（转发消息带 local 标记）——http、任意端口、本机与内网地址放行；不带标记照旧拦。
+test("M9 本地模型：带 local 标记放行 http／任意端口／本机与内网地址；不带标记照旧拦", async () => {
+  for (const url of ["http://127.0.0.1:8777/v1/chat/completions", "http://localhost:1234/v1/chat", "http://192.168.1.10:8080/v1/chat",
+    "https://10.0.0.5/v1/chat", "http://[::1]:8080/v1/chat", "http://100.64.1.5:11434/v1/chat", "http://[fd00::1]:8080/v1/chat"]) {
+    const ok = await prepareManual(manualMsg({ url, local: true }), async () => [{ address: "127.0.0.1", family: 4 }]);
+    assert.equal(ok.url, url);
+    assert.equal(ok.init.headers.authorization, "Bearer real-key-123"); // 照样不换鉴权
+    await assert.rejects(() => prepareManual(manualMsg({ url })), (e) => e.code === "blocked", `不带标记应当拦下 ${url}`);
+  }
+});
+
+test("M10 本地模型仍拦链路本地、组播、保留、未指定与带账号密码；域名解析到这些也拦，解析到内网放行；整条转发链真发出去", async () => {
+  for (const url of ["http://169.254.169.254/latest/meta-data", "http://224.0.0.1/", "http://0.0.0.0:8080/v1", "http://240.0.0.1/",
+    "http://[fe80::1]/v1", "http://[ff02::1]/", "http://u:p@127.0.0.1:8777/v1", "ftp://127.0.0.1/v1"]) {
+    await assert.rejects(() => prepareManual(manualMsg({ url, local: true })), (e) => e.code === "blocked", `应当拦下 ${url}`);
+  }
+  const msg = manualMsg({ url: "http://my-mac.local:8777/v1/chat", local: true });
+  assert.equal((await prepareManual(msg, async () => [{ address: "192.168.1.5", family: 4 }])).url, "http://my-mac.local:8777/v1/chat");
+  await assert.rejects(() => prepareManual(msg, async () => [{ address: "169.254.1.1", family: 4 }]), (e) => e.code === "blocked");
+  await assert.rejects(() => prepareManual(msg, async () => { throw new Error("ENOTFOUND"); }), (e) => e.code === "blocked");
+  // 经 createOfficial 的整条转发链：带标记的本机地址真的发出去、回复分段回传
+  const fetchImpl = fakeFetch();
+  const { off } = mkOfficial({}, fetchImpl);
+  const c = collect();
+  await off.onMessage(manualMsg({ url: "http://127.0.0.1:8777/v1/chat/completions", local: true }), c.send);
+  assert.equal(fetchImpl.reqs[0].url, "http://127.0.0.1:8777/v1/chat/completions");
+  assert.equal(fetchImpl.reqs[0].init.headers.authorization, "Bearer real-key-123");
+  assert.deepEqual(c.out.map((m) => m.type), ["model_head", "model_chunk", "model_chunk", "model_chunk", "model_end"]);
+  // 不带标记的同地址经整条链：运行器拦下，回 model_error，不发请求
+  const fetchImpl2 = fakeFetch();
+  const { off: off2 } = mkOfficial({}, fetchImpl2);
+  const c2 = collect();
+  await off2.onMessage(manualMsg({ url: "http://127.0.0.1:8777/v1/chat/completions" }), c2.send);
+  assert.equal(fetchImpl2.reqs.length, 0);
+  assert.equal(c2.out.at(-1)?.type, "model_error");
+});
+
+test("M11 isLocalAllowedIp：本机/内网/运营商内网/公网放行；链路本地、组播、保留、未指定拦", () => {
+  for (const ip of ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.5.5", "100.64.1.5", "::1", "fd00::1", "fec0::1", "93.184.216.34", "198.18.0.5", "2606:4700:4700::1111"]) {
+    assert.equal(isLocalAllowedIp(ip), true, `${ip} 应放行`);
+  }
+  for (const ip of ["169.254.1.1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "192.0.2.1", "::", "fe80::1", "ff02::1", "2001:db8::1", "::ffff:169.254.1.1", "不是地址"]) {
+    assert.equal(isLocalAllowedIp(ip), false, `${ip} 应拦下`);
+  }
+});
+
+// @意图-7rdmbt(2026-12-06) R975 整改：v6 按字节判定后与服务端 LOCAL_NET 逐条一致——下面这份向量在 server/test/providers.unit.test.ts 的 S7 里有同一份，
+// 两边任何一边改了判定规则，另一边的这条用例就会红。
+test("M12 本地模型 v6 判定与服务端一致：IPv4 兼容地址、NAT64 内嵌、十六进制映射、展开写的未指定、0100::/64 都拦；本机/ULA/site-local/公网放行", async () => {
+  for (const ip of ["::1", "0:0:0:0:0:0:0:1", "fd00::1", "fdff::1", "fc00::", "fec0::1", "fed0::1", "feff::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:0a00:0001",
+    "64:ff9b::10.0.0.1", "64:ff9b::93.184.216.34", "2606:4700:4700::1111"]) {
+    assert.equal(isLocalAllowedIp(ip), true, `${ip} 应放行`);
+  }
+  for (const ip of ["::10.0.0.1", "::127.0.0.1", "::169.254.169.254", "::0.0.0.0", "64:ff9b::169.254.169.254", "64:ff9b::a9fe:a9fe", "64:ff9b::0.0.0.0",
+    "::ffff:a9fe:a9fe", "0:0:0:0:0:0:0:0", "100::1", "0100::1", "febf::1", "fe80::1%en0", "1.2.3.4.5"]) {
+    assert.equal(isLocalAllowedIp(ip), false, `${ip} 应拦下`);
+  }
+  // 地址层面：这些写法放进 URL 也必须被拦下（本机与内网照常放行）
+  for (const url of ["http://[::169.254.169.254]/v1", "http://[64:ff9b::169.254.169.254]/v1", "http://[::ffff:a9fe:a9fe]/v1", "http://[100::1]/v1"]) {
+    await assert.rejects(() => prepareManual(manualMsg({ url, local: true })), (e) => e.code === "blocked", `应当拦下 ${url}`);
+  }
+  assert.equal((await prepareManual(manualMsg({ url: "http://[::1]:8080/v1", local: true }))).url, "http://[::1]:8080/v1");
 });

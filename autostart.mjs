@@ -48,6 +48,15 @@ export const ONLY_MAC = "开机自启目前只支持 Mac 和 Windows";
 export const TASK_PREFIX = "AgentHubRunner";
 
 const real = (p) => { try { return realpathSync(p); } catch { return path.resolve(p); } };
+/** @意图-zmke5s(2026-11-30): 从 <home>/bin/<版本>/runner.mjs 解析自启副本版本；plist 里 current 软链经 real() 解到真实目录。 */
+const COPY_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+function copyVersionOf(script, env) {
+  if (!script) return null;
+  const rel = path.relative(real(path.join(runnerHome(env), "bin")), real(script));
+  const parts = rel.split(path.sep);
+  if (parts.length !== 2 || parts[1] !== "runner.mjs" || !COPY_VERSION_RE.test(parts[0])) return null;
+  return parts[0];
+}
 
 /** 运行器自己的目录（配置、副本、日志都在这下面）；测试可用 AGENT_RUNNER_HOME 换掉 */
 export const runnerHome = (env = process.env) => env.AGENT_RUNNER_HOME || path.join(os.homedir(), ".agent-runner");
@@ -232,13 +241,14 @@ export async function autostartStatus({ configFile, env = process.env, launchctl
   const cfg = path.resolve(configFile);
   const label = labelFor(cfg, env);
   const plist = plistPathFor(cfg, env);
-  const out = { supported: platform === "darwin", installed: existsSync(plist), loaded: false, pid: null, label, plist, log: logFileFor(cfg, env), problems: [] };
+  const out = { supported: platform === "darwin", installed: existsSync(plist), loaded: false, pid: null, version: null, label, plist, log: logFileFor(cfg, env), problems: [] };
   if (!out.supported) return out;
   if (out.installed) {
     const xml = readFileSync(plist, "utf8");
     const args = [...(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml)?.[1] ?? "").matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
     if (args[0] && !existsSync(args[0])) out.problems.push(`找不到 node：${args[0]}（换过 Node 的装法？重新运行 autostart on）`);
     if (args[1] && !existsSync(args[1])) out.problems.push(`找不到运行器副本：${args[1]}（重新运行 autostart on）`);
+    out.version = copyVersionOf(args[1], env);
   }
   const r = await launchctl(["print", `gui/${uid()}/${label}`]);
   if (r.code === 0) {
@@ -345,7 +355,13 @@ export async function autostartStatusWindows({ configFile, env = process.env, sc
   const cfg = path.resolve(configFile);
   const name = taskNameFor(cfg, env);
   const cmd = taskCmdFor(cfg, env);
-  const out = { supported: true, installed: existsSync(cmd), loaded: false, pid: null, task: name, cmd, log: logFileFor(cfg, env), problems: [] };
+  const out = { supported: true, installed: existsSync(cmd), loaded: false, pid: null, version: null, task: name, cmd, log: logFileFor(cfg, env), problems: [] };
+  if (out.installed) {
+    try {
+      const v = readFileSync(path.join(runnerHome(env), "bin", "current.txt"), "utf8").trim();
+      out.version = COPY_VERSION_RE.test(v) ? v : null;
+    } catch { /* 还没写过 current.txt：保持 null */ }
+  }
   const r = await schtasks(["/query", "/tn", name, "/fo", "csv"]);
   if (r.code === 0) {
     out.loaded = true;

@@ -11,7 +11,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { bootstrapHelp, cleanPath, autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, configTag, installCopy, LABEL, labelFor, logFileFor, ONLY_MAC, pickNode, plistPathFor, plistXml, TASK_PREFIX, taskCmdFor, taskCmdText, taskNameFor, truncateLogIfBig } from "../autostart.mjs";
+import { bootstrapHelp, cleanPath, autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, autostartStatusWindows, configTag, installCopy, LABEL, labelFor, logFileFor, ONLY_MAC, pickNode, plistPathFor, plistXml, TASK_PREFIX, taskCmdFor, taskCmdText, taskNameFor, truncateLogIfBig } from "../autostart.mjs";
 import {
   decideAutostart, explainError, explainNetError, explainPairFailure, isNpx, loadConfig, main, NO_DIR, nodeTooOld, NPX_CMD, PAIR_ERR, pair,
   parsePairTarget, progName, readLock, RUNNER_VERSION, startRunner, takeLock, newerVersion, waitNewHolder,
@@ -117,10 +117,11 @@ describe("R666 更傻瓜的安装配对", () => {
     assert.equal(existsSync(path.join(tmp, "r2.json")), false);
   });
 
-  it("R3 配对失败翻成大白话：先看服务器给的 code，老服务器按 400/410/409 猜；404/405/不是 JSON 说「不是 agent-hub 服务器」；5xx；真的配一个回网页的服务器", async () => {
-    for (const k of ["bad_code", "used", "replaced", "expired", "device_exists", "bad_input"]) assert.equal(explainPairFailure(400, { code: k, error: "x" }), `配对失败：${PAIR_ERR[k]}`);
+  it("R3 配对失败翻成大白话：先看服务器给的 code，老服务器按 400/410 猜；404/405/不是 JSON 说「不是 agent-hub 服务器」；5xx；真的配一个回网页的服务器", async () => {
+    for (const k of ["bad_code", "used", "replaced", "expired", "bad_input"]) assert.equal(explainPairFailure(400, { code: k, error: "x" }), `配对失败：${PAIR_ERR[k]}`);
     assert.match(explainPairFailure(410, { error: "配对码过期了" }), /过期了（5 分钟有效）.*换一个码/);
-    assert.match(explainPairFailure(409, { error: "已经连着" }), /已经连着一台电脑了.*断开/);
+    // 意图-zwb3y9：device_exists 退役，409 不再特判，原样回服务器给的原因
+    assert.match(explainPairFailure(409, { error: "已经连着" }), /配对失败（409）：已经连着/);
     assert.match(explainPairFailure(400, { error: "配对码不对或已经用过了" }), /配对码不对：请从网页上原样复制/);
     assert.match(explainPairFailure(404, { message: "Route not found" }), /不是 agent-hub 服务器（回了 404）/);
     assert.match(explainPairFailure(405, null), /不是 agent-hub 服务器（回了 405）/);
@@ -244,6 +245,7 @@ describe("R666 更傻瓜的安装配对", () => {
       const r = await run(process.execPath, [runnerFile, "start"], { env });
       assert.equal(hello.runner_version, RUNNER_VERSION);
       assert.equal(hello.autostart, true);
+      assert.equal(hello.autostart_version, RUNNER_VERSION);
       assert.ok(r.stdout.includes("（开机自启，在后台运行）"), r.stdout);
       assert.equal(r.stdout.includes("Ctrl-C"), false, r.stdout);
       // 开机自启时配置坏了：说清楚、退出 0（不让 launchd 反复拉起）
@@ -349,7 +351,7 @@ describe("R666 更傻瓜的安装配对", () => {
     await autostartOn({ configFile: env.AGENT_RUNNER_CONFIG, version: "9.9.10", srcDir: root, env, launchctl, platform: "darwin" });
     assert.equal(readlinkSync(path.join(home, "bin", "current")), "9.9.10");
     const st = await autostartStatus({ configFile: env.AGENT_RUNNER_CONFIG, env, launchctl, platform: "darwin" });
-    assert.equal(st.installed, true); assert.equal(st.loaded, true); assert.equal(st.pid, 4242); assert.deepEqual(st.problems, []);
+    assert.equal(st.installed, true); assert.equal(st.loaded, true); assert.equal(st.pid, 4242); assert.equal(st.version, "9.9.10"); assert.deepEqual(st.problems, []);
     writeFileSync(r.plist, xml.replace(r.node, "/nope/node"));
     assert.match((await autostartStatus({ configFile: env.AGENT_RUNNER_CONFIG, env, launchctl, platform: "darwin" })).problems.join(), /找不到 node：\/nope\/node/);
     calls.length = 0;
@@ -424,8 +426,10 @@ describe("R666 更傻瓜的安装配对", () => {
     assert.ok(create.includes("/ru") && create.includes("chensen"), "跑在当前用户下");
     assert.ok(create.includes("/rl") && create.includes("limited"), "普通权限，不提权");
     assert.ok(calls.some((a) => a[0] === "/run"), "马上起一次");
+    assert.equal((await autostartStatusWindows({ configFile: env.AGENT_RUNNER_CONFIG, env, schtasks })).version, "9.9.9", "Windows 自启版本从 current.txt 解析");
     assert.equal((await autostartOffWindows({ configFile: env.AGENT_RUNNER_CONFIG, env, schtasks })).wasOn, true);
     assert.equal(existsSync(r.cmd), false);
+    assert.equal((await autostartStatusWindows({ configFile: env.AGENT_RUNNER_CONFIG, env, schtasks })).version, null, "计划任务删掉后不再报残留 current.txt 版本");
     assert.ok(calls.some((a) => a[0] === "/delete" && a.includes("/f")));
   });
 
@@ -553,6 +557,70 @@ describe("R666 更傻瓜的安装配对", () => {
       assert.ok(!out.includes("已设开机自启"), out);
     } finally {
       console.log = origLog; held.kill();
+      for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
+      Object.assign(process.env, keep);
+    }
+  });
+
+  it("R18 @意图-zmke5s：前台 start 发现自启还指旧版 → 放锁、自动重装到当前版本、等后台接管后退出", async () => {
+    const env = envFor("r18");
+    const keep = { ...process.env };
+    const logs = [];
+    const capture = (msg) => { logs.push(String(msg)); };
+    const depsLog = (msg) => capture(msg);
+    try {
+      Object.assign(process.env, env, { AGENT_RUNNER_LAUNCHD: "" });
+      mkdirSync(path.dirname(env.AGENT_RUNNER_CONFIG), { recursive: true });
+      writeFileSync(env.AGENT_RUNNER_CONFIG, JSON.stringify({ server: "http://127.0.0.1:9", device_id: "d", token: "t", bot_dirs: {} }));
+      const launchctl = async () => ({ code: 0, stdout: "", stderr: "" });
+      // 先造一份旧版自启：current 指向 0.15.0
+      await autostartOn({ configFile: env.AGENT_RUNNER_CONFIG, version: "0.15.0", srcDir: root, env, launchctl, platform: "darwin" });
+      const st = await autostartStatus({ configFile: env.AGENT_RUNNER_CONFIG, env, launchctl, platform: "darwin" });
+      assert.equal(st.version, "0.15.0");
+      let waited = false;
+      let started = false;
+      await main(["start"], "test-runner", {
+        platform: "darwin", launchctl,
+        autostartStatus: async () => st,
+        waitNewHolder: async () => { waited = true; return { pid: 999999, version: RUNNER_VERSION }; },
+        // 自动切成功后不应再回退到前台连接；如果回退，直接抛错，反向验证不会挂起。
+        startRunner: () => { started = true; throw new Error("R18 自动切后不该再启动前台连接"); },
+        log: depsLog,
+      });
+      assert.equal(waited, true, "应该等新后台进程接上");
+      assert.equal(started, false, "自动切后应直接交给后台，不再前台连接");
+      assert.equal(readlinkSync(path.join(env.AGENT_RUNNER_HOME, "bin", "current")), RUNNER_VERSION);
+      assert.ok(existsSync(path.join(env.AGENT_RUNNER_HOME, "bin", RUNNER_VERSION, "runner.mjs")));
+      assert.equal(existsSync(`${env.AGENT_RUNNER_CONFIG}.lock`), false, "交给后台后自己的锁要释放");
+      assert.ok(logs.join("\n").includes(`先把自启更新到 ${RUNNER_VERSION}`), logs.join("\n"));
+      assert.ok(logs.join("\n").includes("已设开机自启"), logs.join("\n"));
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
+      Object.assign(process.env, keep);
+    }
+  });
+
+  it("R19 @意图-zmke5s：自启版本比当前运行器新时不降级，继续前台跑", async () => {
+    const env = envFor("r19");
+    const keep = { ...process.env };
+    const logs = [];
+    try {
+      Object.assign(process.env, env, { AGENT_RUNNER_LAUNCHD: "" });
+      mkdirSync(path.dirname(env.AGENT_RUNNER_CONFIG), { recursive: true });
+      writeFileSync(env.AGENT_RUNNER_CONFIG, JSON.stringify({ server: "http://127.0.0.1:9", device_id: "d", token: "t", bot_dirs: {} }));
+      let started = false;
+      let reinstalled = false;
+      const launchctl = async (a) => { if (a[0] === "bootstrap") reinstalled = true; return { code: 0, stdout: "", stderr: "" }; };
+      await main(["start"], "test-runner", {
+        platform: "darwin", launchctl,
+        autostartStatus: async () => ({ installed: true, version: "99.0.0" }),
+        startRunner: () => { started = true; throw new Error("R19-SENTINEL"); },
+        log: (msg) => { logs.push(String(msg)); },
+      }).catch((e) => { if (!/R19-SENTINEL/.test(String(e?.message ?? e))) throw e; });
+      assert.equal(started, true, "自启更新时继续前台跑");
+      assert.equal(reinstalled, false, "不得把自启降级");
+      assert.ok(logs.join("\n").includes("不降级"), logs.join("\n"));
+    } finally {
       for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
       Object.assign(process.env, keep);
     }

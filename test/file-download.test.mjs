@@ -104,9 +104,10 @@ describe("意图-q6kvzh 运行器下载到共享资料库", () => {
     session.killAll();
   });
 
-  it("D10 运行器版本与发布清单：0.16.0 且 files 含 file-download.mjs", async () => {
+  it("D10 运行器版本与发布清单：至少 0.16.0 且 files 含 file-download.mjs", async () => {
     const pkg = JSON.parse(readFileSync(path.resolve(import.meta.dirname, "..", "package.json"), "utf8"));
-    assert.equal(pkg.version, "0.16.0");
+    assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+    assert.ok(pkg.version === "0.16.0" || pkg.version.localeCompare("0.16.0", undefined, { numeric: true }) > 0, pkg.version);
     assert.ok(pkg.files.includes("file-download.mjs"));
     assert.equal(bodyOf(BODY).length, BODY.length);
   });
