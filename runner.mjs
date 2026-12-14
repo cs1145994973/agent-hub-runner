@@ -32,6 +32,7 @@ import { searchWeb, cleanSearchConfig, searchConfigStatus } from "./search.mjs";
 import { uploadLocalFile } from "./file-upload.mjs"; // R823
 import { downloadToLibrary } from "./file-download.mjs"; // 意图-q6kvzh
 import { createOfficial } from "./official.mjs"; // R912
+import { createMcp, MCP_CAP } from "./mcp.mjs"; // @意图-et8xeu(2026-12-14)：MCP 服务端跑在用户电脑上的那一半
 import { autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
 
 export const PROTOCOL_VERSION = 4; // R773：remove_binding（软删除 bot 时解除本机目录绑定）；R912：官方套餐登录 / 模型请求转发
@@ -355,10 +356,12 @@ const wsUrlOf = (server) => `${server.replace(/^http/, "ws")}/devices/ws`;
 // @意图#R729(2026-11-04): 新消息 browser {id, bot_id, action, args} → result（截图或元素清单）、browser_open {id, bot_id} → result（网页点「打开 bot 的浏览器」）；
 // 浏览器不看这个 bot 有没有选目录（资料目录在 ~/.agent-runner/browser-profiles/<bot_id>/，和授权目录无关）；断线不关浏览器（重连后接着用）
 // @意图#R912(2026-11-20): 多管官方套餐（official.mjs）：登录 / 退出 / 模型请求转发都交给它，令牌只写本机配置；测试可注入 oauth / fetch
-export function createSession(cfg, { log = say, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), changes, browser, search, oauth, modelFetch } = {}) {
+export function createSession(cfg, { log = say, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), changes, browser, search, oauth, modelFetch, mcp: mcpDeps } = {}) {
   const searchImpl = search ?? searchWeb; // R751：测试注入，默认真搜
   const official = createOfficial(cfg, { save: () => saveConfig(cfg, file), log, oauth, ...(modelFetch ? { fetchImpl: modelFetch } : {}) });
   const sharedLibrary = libraryDir();
+  // @意图-et8xeu(2026-12-14): MCP 服务端跑在用户电脑上：起进程、转发 stdio、代理远程请求、读共享资料库根目录的 mcp.json。
+  const mcp = createMcp({ libraryDir: sharedLibrary, log, platform, ...(mcpDeps ?? {}) });
   let dirs = botDirsOf(cfg); // bot_id → 工作目录
   let browsers = browser; // R729：每个 bot 一只浏览器，用到时才建
   const browserMgr = () => (browsers ??= createBrowserManager({ log }));
@@ -568,10 +571,12 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
       if (msg.type === "search") return handleSearch(send, msg); // R751
       if (msg.type === "search_config") return handleSearchConfig(send, msg); // R751
       if (official.handles(msg.type)) return official.onMessage(msg, send); // R912
-      if (msg.type === "abort") { jobs.get(msg.id)?.abort(); picks.get(msg.id)?.abort(); official.abort(msg.id); }
+      if (mcp.handles(msg.type)) return mcp.onMessage(msg, send); // @意图-et8xeu：MCP 的 13 条消息
+      if (msg.type === "abort") { jobs.get(msg.id)?.abort(); picks.get(msg.id)?.abort(); official.abort(msg.id); mcp.abort(msg.id); }
       return undefined;
     },
     killAll() {
+      mcp.killAll(); // @意图-et8xeu：断线/退出时杀光所有 MCP 服务端进程（管道断了不能续传）
       official.killAll(); // R912
       for (const ac of jobs.values()) ac.abort();
       for (const ac of picks.values()) ac.abort();
@@ -580,6 +585,13 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
     },
     /** R729：运行器退出时关掉所有 bot 的浏览器 */
     closeBrowsers() { return browsers ? browsers.closeAll() : Promise.resolve(); },
+    /** @意图-et8xeu(2026-12-14)：这台电脑上有哪些 MCP 服务端（hello / 心跳报名字；完整配置等服务器用 mcp_config 来要） */
+    mcpServerNames() { return mcp.serverNames(); },
+    /** @意图-et8xeu(2026-12-14)：启动时读一次 mcp.json 并盯着它变（变了发 mcp_servers_changed） */
+    startMcpWatch(send) { return mcp.watchConfig(send); },
+    stopMcpWatch() { mcp.stopWatch(); },
+    /** @意图-et8xeu(2026-12-14)：连接一断就杀光 MCP 服务端进程（管道断了不能挂起续传，跟普通调用不一样） */
+    killMcp() { mcp.killAll(); },
   };
 }
 
@@ -662,9 +674,14 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     ws = sock;
     sock.addEventListener("open", () => {
       connectedAt = Date.now(); lastRecvAt = connectedAt; // R952
-      send(sock, { type: "hello", version: PROTOCOL_VERSION, device_id: cfg.device_id, token: cfg.token, bot_dirs: session.botDirs, library_dir: libraryDir(),
-        name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, autostart_version: autostartVersion, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本
-      beat = setInterval(() => send(sock, { type: "ping", browser: browserInfo() }), HEARTBEAT_MS);
+      // @意图-et8xeu(2026-12-14): 先把本机 mcp.json 读一遍并盯上，hello 里就能带上 MCP 服务端名字与能力位。
+      void session.startMcpWatch((m) => send(sock, m)).catch(() => undefined).then(() => {
+        if (ws !== sock) return;
+        send(sock, { type: "hello", version: PROTOCOL_VERSION, device_id: cfg.device_id, token: cfg.token, bot_dirs: session.botDirs, library_dir: libraryDir(),
+          name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, autostart_version: autostartVersion, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true,
+          caps: [MCP_CAP], mcp_servers: session.mcpServerNames() }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本；@意图-et8xeu：caps 能力位与 MCP 服务端名字
+      });
+      beat = setInterval(() => send(sock, { type: "ping", browser: browserInfo(), mcp_servers: session.mcpServerNames() }), HEARTBEAT_MS); // @意图-et8xeu：心跳也报一次名字
     });
     sock.addEventListener("message", (ev) => {
       lastRecvAt = Date.now(); // R952：任何服务器消息都算收到（pong 也走这里）
@@ -694,6 +711,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     });
     sock.addEventListener("close", (ev) => {
       clearInterval(beat);
+      session.killMcp(); // @意图-et8xeu：MCP 长驻进程断线就杀（不保活），下次调用时 pi 会懒重连
       if (ws === sock) ws = null;
       // @意图#R957(2026-11-24): 不再一断就杀活。正常/异常链路断开先保活，给宽限期等重连；
       // 停止、令牌失效、吊销、被顶掉仍照旧立即杀（不给被吊销的设备留活口）。
@@ -725,6 +743,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     if (stopped) return;
     stopped = true;
     session.killAll();
+    session.stopMcpWatch(); // @意图-et8xeu
     dropResume(); // R957
     void session.closeBrowsers(); // R729
     clearInterval(beat);
