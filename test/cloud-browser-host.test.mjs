@@ -6,17 +6,19 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { createBrowserHost } from "../../cloud-pc/guest/browser-host.mjs";
 import { createCloudBrowserClient } from "../cloud-browser.mjs";
 
+// 公开仓 agent-hub-runner 只同步 agent-hub/runner，没有同仓的 cloud-pc/：文件不在就整组跳过（别在顶层静态 import）
+const hostModule = new URL("../../cloud-pc/guest/browser-host.mjs", import.meta.url);
 const home = process.env.R729_BROWSER_HOME;
-const skip = !home || !existsSync(path.join(home, "browser/node_modules/playwright-core/package.json")) || !existsSync(path.join(home, "browsers"));
+const skip = !existsSync(hostModule) || !home || !existsSync(path.join(home, "browser/node_modules/playwright-core/package.json")) || !existsSync(path.join(home, "browsers"));
 
 describe("云电脑浏览器宿主（真 Chromium，headless 代替 Xvfb）", { skip }, () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "cb-host-"));
   const pwDir = path.join(tmp, "pw");
   const dataDir = path.join(tmp, "data");
   const socketPath = path.join(tmp, "host.sock");
+  let createBrowserHost;
   let host;
   let handle;
   let client;
@@ -32,6 +34,7 @@ describe("云电脑浏览器宿主（真 Chromium，headless 代替 Xvfb）", { 
 
   before(async () => {
     const { mkdirSync } = await import("node:fs");
+    ({ createBrowserHost } = await import(hostModule.href));
     mkdirSync(pwDir, { recursive: true });
     symlinkSync(path.join(home, "browser/node_modules"), path.join(pwDir, "node_modules"));
     symlinkSync(path.join(home, "browsers"), path.join(pwDir, "browsers"));
