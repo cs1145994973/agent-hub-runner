@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { opBash, opEdit, opRead, opWrite, resolveInside, shellFor } from "../ops.mjs";
 import { parseArgs, saveConfig, loadConfig } from "../runner.mjs";
 
@@ -166,6 +166,70 @@ describe("R636 运行器：bash", () => {
     assert.match(script, /2>&1 \| ForEach-Object/);
     assert.deepEqual(shellFor("echo hi", "darwin"), { file: "bash", args: ["-c", "echo hi"] });
     assert.deepEqual(shellFor("echo hi", "linux"), { file: "bash", args: ["-c", "echo hi"] });
+  });
+});
+
+// @意图-3hfwgd(2026-12-23): 命令正常结束后也要清本命令进程组里的残留（无头 Chrome 孤儿的根因）；并发命令、别的进程组不能误伤。
+describe("意图-3hfwgd 命令结束清进程组", () => {
+  const rm = (f) => rmSync(f, { force: true });
+  const pidOf = (f) => {
+    const n = Number(readFileSync(f, "utf8").trim());
+    assert.ok(Number.isInteger(n) && n > 0, `应拿到 pid（${f}）：${n}`);
+    return n;
+  };
+  it("H1 正常结束也清后台残留（兼持着输出管道也不拖到超时）", { skip: isWin ? "POSIX only" : false }, async () => {
+    const pidFile = path.join(root, "h1.pid");
+    rm(pidFile);
+    const chunks = [];
+    const t0 = Date.now();
+    const r = await opBash({ command: `sleep 30 & echo $! > ${JSON.stringify(pidFile)}; echo done`, timeout: 6 }, root, { onData: (d) => chunks.push(String(d)) });
+    const took = Date.now() - t0;
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.timedOut, false, "不能等到超时才结束");
+    assert.match(chunks.join(""), /done/);
+    assert.ok(took < 4000, `应很快返回（不能拖到默认超时）：${took}ms`);
+    assert.equal(isAlive(pidOf(pidFile)), false, "后台残留子进程应被清掉");
+  });
+  it("H2 忽略 TERM 的残留：约 1 秒宽限后被 SIGKILL", { skip: isWin ? "POSIX only" : false }, async () => {
+    const pidFile = path.join(root, "h2.pid");
+    rm(pidFile);
+    const t0 = Date.now();
+    const r = await opBash({ command: `(trap '' TERM; while :; do sleep 1; done) & p=$!; sleep 0.3; echo $p > ${JSON.stringify(pidFile)}; echo spawned`, timeout: 6 }, root);
+    const took = Date.now() - t0;
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.timedOut, false, "不能等到超时才结束（应自己强杀后返回）");
+    assert.ok(took >= 800, `应先等约 1 秒宽限再强杀：${took}ms`);
+    assert.ok(took < 6000, `不能拖太久：${took}ms`);
+    assert.equal(isAlive(pidOf(pidFile)), false, "忽略 TERM 的残留应被 SIGKILL");
+  });
+  it("H3 并发命令互不影响", { skip: isWin ? "POSIX only" : false }, async () => {
+    const pidFile = path.join(root, "h3.pid");
+    rm(pidFile);
+    rm(path.join(root, "h3-b.txt"));
+    const [a, b] = await Promise.all([
+      opBash({ command: `sleep 30 & echo $! > ${JSON.stringify(pidFile)}; echo a`, timeout: 6 }, root),
+      opBash({ command: "sleep 0.8; echo b > h3-b.txt; echo b" }, root),
+    ]);
+    assert.equal(a.exitCode, 0);
+    assert.equal(b.exitCode, 0);
+    assert.equal(readFileSync(path.join(root, "h3-b.txt"), "utf8").trim(), "b");
+    assert.equal(isAlive(pidOf(pidFile)), false, "第一条命令的残留应被清掉");
+  });
+  it("H4 不伤别的进程组（命令之外的进程照常活）", { skip: isWin ? "POSIX only" : false }, async () => {
+    const outsider = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    try {
+      const r = await opBash({ command: "sleep 30 & echo x", timeout: 6 }, root);
+      assert.equal(r.exitCode, 0);
+      assert.equal(isAlive(outsider.pid), true, "命令之外的进程不应被杀");
+    } finally {
+      try { process.kill(-outsider.pid, "SIGKILL"); } catch { /* 已经没了 */ }
+    }
+  });
+  it("H5 普通命令零额外开销", { skip: isWin ? "POSIX only" : false }, async () => {
+    const t0 = Date.now();
+    const r = await opBash({ command: "true" }, root);
+    assert.equal(r.exitCode, 0);
+    assert.ok(Date.now() - t0 < 800, `普通命令不应明显变慢：${Date.now() - t0}ms`);
   });
 });
 

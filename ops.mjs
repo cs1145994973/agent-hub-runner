@@ -144,6 +144,37 @@ function killGroup(child, platform = process.platform) {
   try { child.kill("SIGKILL"); } catch { /* ignore */ }
 }
 
+/** 命令正常结束（或超时／中止）后，给本命令进程组里残留子进程的宽限：先 TERM，等这么久还在就 KILL。 */
+// @意图-3hfwgd(2026-12-23): 命令结束时清掉本命令进程组里的残留子进程——夜里清掉的 10 个孤儿无头 Chrome 就是命令里后台留下、
+//   shell 退出了它们还在原进程组里挂着；只在超时／中止时才 killGroup 不够。
+export const BASH_REAP_GRACE_MS = 1000;
+const BASH_REAP_POLL_MS = 50;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** POSIX 上这个进程组里还有活成员吗（kill(-pgid, 0)：ESRCH＝没了，EPERM＝有但不归我杀）。 */
+function groupAlive(pgid) {
+  try { process.kill(-pgid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+/**
+ * @意图-3hfwgd(2026-12-23): 回收一条命令留下的进程组残留（POSIX 才有效：detached 的 shell 自己就是组长，pgid＝它的 pid）。
+ * 组里没残留时立刻返回（绝大多数命令零开销）；有的话先 SIGTERM，最多等 graceMs（约 1 秒），还在就 SIGKILL。
+ * 只动这一个进程组：并发命令是各自的组、长期终端是另一套 PTY、setsid/nohup 脱离到新组的进程本来就清不到。
+ * Windows 没有负进程组、父进程退出后 taskkill /T 也找不到树，暂不覆盖。
+ */
+export async function reapGroup(pgid, { platform = process.platform, graceMs = BASH_REAP_GRACE_MS } = {}) {
+  if (platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) return;
+  if (!groupAlive(pgid)) return;
+  try { process.kill(-pgid, "SIGTERM"); } catch { /* 组已经没了 */ }
+  const deadline = Date.now() + Math.max(0, graceMs);
+  while (Date.now() < deadline) {
+    await sleepMs(BASH_REAP_POLL_MS);
+    if (!groupAlive(pgid)) return;
+  }
+  try { process.kill(-pgid, "SIGKILL"); } catch { /* ignore */ }
+  for (let i = 0; i < 20 && groupAlive(pgid); i += 1) await sleepMs(25);
+}
+
 /**
  * 按平台选执行器。
  * Windows 上没有 bash：用 PowerShell，整段脚本转 UTF-16LE base64 传给 -EncodedCommand。
@@ -193,6 +224,17 @@ export function opBash(args, root, { onData, signal, platform = process.platform
     const child = spawn(shell.file, shell.args, { cwd: root, detached: platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: process.env, windowsHide: true });
     let timedOut = false;
     let aborted = false;
+    // @意图-3hfwgd(2026-12-23): 主 shell 一退出（正常退出也算）就开始清本命令进程组里的残留；
+    //   不等 close——后台子进程可能攥着 stdout/stderr 管道让 close 迟迟不来，清掉后管道才关、结果才返回。
+    let reaping;
+    const startReap = () => {
+      if (!reaping) {
+        reaping = reapGroup(child.pid, { platform }).catch((e) => {
+          console.error(`reap bash process group failed pid=${child.pid}: ${e instanceof Error ? e.message : String(e)}`);
+        });
+      }
+      return reaping;
+    };
     const timer = setTimeout(() => { timedOut = true; killGroup(child, platform); }, timeoutS * 1000);
     const onAbort = () => { aborted = true; killGroup(child, platform); };
     if (signal) {
@@ -203,10 +245,13 @@ export function opBash(args, root, { onData, signal, platform = process.platform
     child.stderr.on("data", (d) => onData?.(d));
     const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
     child.on("error", (e) => { done(); reject(e); });
+    child.on("exit", () => { void startReap(); });
     child.on("close", (code, sig) => {
       done();
       const exitCode = code ?? (sig ? 128 + (os.constants.signals[sig] ?? 0) : 1);
-      resolve({ exitCode, timedOut, aborted, timeout: timeoutS });
+      const finish = () => resolve({ exitCode, timedOut, aborted, timeout: timeoutS });
+      if (reaping) void reaping.then(finish);
+      else finish();
     });
   });
 }

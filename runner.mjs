@@ -26,14 +26,17 @@ import readline from "node:readline/promises";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { runOp } from "./ops.mjs";
+import { createTerminalManager } from "./terminals.mjs"; // @意图-axw6xw(2026-12-21): 长期常驻终端会话
 import { buildChangeRecord, changesDirFor, CHANGE_ID_RE, createChangeStore } from "./changes.mjs";
 import { browserStatus, createBrowserManager, installBrowser } from "./browser.mjs";
+import { cloudBrowserSocketOf, cloudBrowserStatus, createCloudBrowserClient, CLOUD_BROWSER_UNAVAILABLE } from "./cloud-browser.mjs"; // @意图-6srgnw(2026-12-17): 云电脑浏览器（uid 1001 宿主进程，经 unix socket）
 import { searchWeb, cleanSearchConfig, searchConfigStatus } from "./search.mjs"; // R751
 import { uploadLocalFile } from "./file-upload.mjs"; // R823
 import { downloadToLibrary } from "./file-download.mjs"; // 意图-q6kvzh
 import { createOfficial } from "./official.mjs"; // R912
 import { createMcp, MCP_CAP } from "./mcp.mjs"; // @意图-et8xeu(2026-12-14)：MCP 服务端跑在用户电脑上的那一半
 import { autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
+import { browseDirectory } from "./dir-browse.mjs"; // @意图-yscjnc(2026-12-21): 网页版目录浏览器——只读列目录
 
 export const PROTOCOL_VERSION = 4; // R773：remove_binding（软删除 bot 时解除本机目录绑定）；R912：官方套餐登录 / 模型请求转发
 /** npm 包名，也是装好后的命令名 */
@@ -356,15 +359,23 @@ const wsUrlOf = (server) => `${server.replace(/^http/, "ws")}/devices/ws`;
 // @意图#R729(2026-11-04): 新消息 browser {id, bot_id, action, args} → result（截图或元素清单）、browser_open {id, bot_id} → result（网页点「打开 bot 的浏览器」）；
 // 浏览器不看这个 bot 有没有选目录（资料目录在 ~/.agent-runner/browser-profiles/<bot_id>/，和授权目录无关）；断线不关浏览器（重连后接着用）
 // @意图#R912(2026-11-20): 多管官方套餐（official.mjs）：登录 / 退出 / 模型请求转发都交给它，令牌只写本机配置；测试可注入 oauth / fetch
-export function createSession(cfg, { log = say, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), changes, browser, search, oauth, modelFetch, mcp: mcpDeps } = {}) {
+export function createSession(cfg, { log = say, platform = process.platform, pickDir = platform === "win32" ? pickDirWindows : pickDirMac, file = configPath(), changes, browser, cloudBrowser, cloudBrowserSocket, search, oauth, modelFetch, mcp: mcpDeps, terminalPty = null } = {}) {
   const searchImpl = search ?? searchWeb; // R751：测试注入，默认真搜
   const official = createOfficial(cfg, { save: () => saveConfig(cfg, file), log, oauth, ...(modelFetch ? { fetchImpl: modelFetch } : {}) });
   const sharedLibrary = libraryDir();
   // @意图-et8xeu(2026-12-14): MCP 服务端跑在用户电脑上：起进程、转发 stdio、代理远程请求、读共享资料库根目录的 mcp.json。
   const mcp = createMcp({ libraryDir: sharedLibrary, log, platform, ...(mcpDeps ?? {}) });
+  // @意图-axw6xw(2026-12-21): 长期常驻终端会话（PTY）。测试可注入 terminalPty 假实现。
+  const terminals = createTerminalManager({ platform, log, pty: terminalPty, logDir: path.join(path.dirname(file), "terminals") });
   let dirs = botDirsOf(cfg); // bot_id → 工作目录
   let browsers = browser; // R729：每个 bot 一只浏览器，用到时才建
   const browserMgr = () => (browsers ??= createBrowserManager({ log }));
+  // @意图-6srgnw(2026-12-17): 云电脑里浏览器由 uid 1001 的宿主进程跑（profile 归它，runner 是 uid 1000 读不到 cookie 文件），
+  // 这里只经 unix socket 说话；没这个环境变量＝普通电脑，仍走上面那套本机浏览器的逻辑。
+  let cloudBrowserClient = cloudBrowser ?? null;
+  const cloudSocket = cloudBrowserSocket !== undefined ? cloudBrowserSocket : cloudBrowserSocketOf();
+  const hasCloudBrowser = () => !!cloudBrowserClient || !!cloudSocket;
+  const cloudBrowserMgr = () => (cloudBrowserClient ??= createCloudBrowserClient({ socketPath: cloudSocket, log }));
   const jobs = new Map(); // 调用 id → AbortController
   const picks = new Map(); // 弹窗 id → AbortController
   let store = changes; // 改动记录（R690），用到时才建
@@ -382,6 +393,23 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
     send({ type: "change_result", id: msg.id, ok: true, found: !!record, ...(record ? { record } : {}) });
   }
 
+  // @意图-axw6xw(2026-12-21): 长期常驻终端的 5 个 op（走普通 call 通道，不跑 runOp；不挂 opBash 的 300 秒超时）。
+  async function handleTerminalCall(send, msg, dir) {
+    const { id, op, args } = msg;
+    try {
+      if (op === "terminal_open") {
+        const t = terminals.create({ id: String(args?.id ?? ""), name: typeof args?.name === "string" ? args.name : "", cwd: typeof args?.cwd === "string" && args.cwd ? args.cwd : dir, cols: args?.cols, rows: args?.rows });
+        send({ type: "result", id, ok: true, terminal: t });
+        return;
+      }
+      if (op === "terminal_list") { send({ type: "result", id, ok: true, terminals: terminals.list() }); return; }
+      if (op === "terminal_read") { send({ type: "result", id, ok: true, ...terminals.read(String(args?.id ?? "")) }); return; }
+      if (op === "terminal_write") { send({ type: "result", id, ok: true, ...terminals.write(String(args?.id ?? ""), typeof args?.data === "string" ? args.data : "") }); return; }
+      if (op === "terminal_stop") { send({ type: "result", id, ok: true, terminal: terminals.stop(String(args?.id ?? "")) }); return; }
+      throw new Error(`不认识的终端操作：${op}`);
+    } catch (e) { send({ type: "result", id, ok: false, error: e?.message ?? String(e) }); }
+  }
+
   async function handleCall(send, msg) {
     const { id, op, args } = msg;
     const bot = typeof msg.bot_id === "string" ? msg.bot_id : "";
@@ -390,6 +418,10 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
     let dir = bot ? (frozen ?? dirs[bot]) : undefined;
     if (!dir) { send({ type: "result", id, ok: false, error: NO_DIR }); return; }
     try { dir = await checkDir(dir); } catch (e) { send({ type: "result", id, ok: false, error: e?.message ?? String(e) }); return; }
+    if (op === "terminal_open" || op === "terminal_list" || op === "terminal_read" || op === "terminal_write" || op === "terminal_stop") {
+      log(`[${bot}] ${op} ${args?.id ?? args?.name ?? ""}`);
+      return handleTerminalCall(send, msg, dir);
+    }
     const ac = new AbortController();
     jobs.set(id, ac);
     log(`[${bot}] ${op === "bash" ? `bash：${args?.command}` : op === "grep" || op === "find" ? `${op}：${args?.pattern}` : `${op}：${args?.path}`}`);
@@ -446,8 +478,35 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
     if (!bot) { send({ type: "result", id, ok: false, error: "缺 bot_id" }); return; }
     log(`[${bot}] 浏览器：${action}${action === "open" ? ` ${args.url ?? ""}` : action === "type" ? `（${String(args.text ?? "").length} 个字）` : ""}`);
     try {
-      const res = await browserMgr().run(bot, action, args);
+      let res;
+      if (hasCloudBrowser()) {
+        // @意图-6srgnw(2026-12-17): 云电脑上的浏览器自动化——和用户在「云电脑浏览器」窗口里用的是同一只浏览器/同一份登录态
+        const r = await cloudBrowserMgr().call("bot_run", { bot_id: bot, action, args }, { timeoutMs: action === "open" || action === "tab_new" ? 60_000 : 30_000 });
+        const { id: _i, ok: _o, ...rest } = r;
+        res = rest;
+      } else res = await browserMgr().run(bot, action, args);
       send({ type: "result", id, ok: true, ...res });
+    } catch (e) {
+      send({ type: "result", id, ok: false, error: e?.message ?? String(e) });
+    }
+  }
+  // @意图-6srgnw(2026-12-17): 网页「云电脑浏览器」窗口的指令（打开/输入/关闭/列标签）——经云电脑浏览器宿主执行；
+  // 只有云电脑环境的运行器有这个能力（本机运行器回明确中文）；输入内容只记动作类型，不把文字写日志。
+  async function handleCloudBrowser(send, msg) {
+    const { id } = msg;
+    const action = typeof msg.action === "string" ? msg.action : "";
+    const args = msg.args && typeof msg.args === "object" ? msg.args : {};
+    log(`[cloud-browser] ${action}${action === "input" ? ` ${String(args.kind ?? "")}` : ""}`);
+    if (!hasCloudBrowser()) { send({ type: "result", id, ok: false, error: CLOUD_BROWSER_UNAVAILABLE }); return; }
+    try {
+      let r;
+      if (action === "open") r = await cloudBrowserMgr().call("viewer_open", { ...(typeof args.url === "string" && args.url ? { url: args.url } : {}) }, { timeoutMs: 60_000 });
+      else if (action === "input") r = await cloudBrowserMgr().call("viewer_input", args, { timeoutMs: 15_000 });
+      else if (action === "close") r = await cloudBrowserMgr().call("viewer_close", {}, { timeoutMs: 10_000 });
+      else if (action === "tabs") r = await cloudBrowserMgr().call("tabs", {}, { timeoutMs: 10_000 });
+      else throw new Error(`不认识的云电脑浏览器动作：${action}`);
+      const { id: _i, ok: _o, ...rest } = r;
+      send({ type: "result", id, ok: true, ...rest });
     } catch (e) {
       send({ type: "result", id, ok: false, error: e?.message ?? String(e) });
     }
@@ -552,6 +611,39 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
     }
   }
 
+  // @意图-yscjnc(2026-12-21): 网页版目录浏览器——只读列目录（只给名字和类型，不读文件内容）＋选目录前复核。
+  async function handleBrowseDir(send, msg) {
+    const { id } = msg;
+    const bot = typeof msg.bot_id === "string" ? msg.bot_id : "";
+    try {
+      const explicit = typeof msg.path === "string" && msg.path.trim() ? msg.path.trim() : "";
+      const wanted = explicit || (bot && dirs[bot] ? dirs[bot] : os.homedir());
+      try {
+        const r = await browseDirectory(wanted, { showHidden: msg.showHidden === true, platform });
+        send({ type: "result", id, ok: true, ...r });
+      } catch (e) {
+        // 没显式传路径、bot 旧目录已不存在（被删/换电脑）：回落到用户主目录，别让弹窗一开就报错
+        if (explicit || wanted === os.homedir()) throw e;
+        const r = await browseDirectory(os.homedir(), { showHidden: msg.showHidden === true, platform });
+        send({ type: "result", id, ok: true, ...r });
+      }
+    } catch (e) {
+      send({ type: "result", id, ok: false, error: e?.message ?? String(e) });
+    }
+  }
+
+  async function handleVerifyDir(send, msg) {
+    const { id } = msg;
+    try {
+      const p = typeof msg.path === "string" ? msg.path.trim() : "";
+      if (!p) throw new Error("缺目录路径");
+      const real = await checkDir(p);
+      send({ type: "result", id, ok: true, dir: real });
+    } catch (e) {
+      send({ type: "result", id, ok: false, error: e?.message ?? String(e) });
+    }
+  }
+
   return {
     get botDirs() { return { ...dirs }; },
     /** R912：这台电脑登录了哪些官方套餐（hello 报给服务器；不带令牌） */
@@ -563,8 +655,11 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
       if (msg.type === "set_binding") return handleSetBinding(send, msg);
       if (msg.type === "remove_binding") return handleRemoveBinding(send, msg);
       if (msg.type === "pick_dir") return handlePick(send, msg);
+      if (msg.type === "browse_dir") return handleBrowseDir(send, msg); // @意图-yscjnc
+      if (msg.type === "verify_dir") return handleVerifyDir(send, msg); // @意图-yscjnc
       if (msg.type === "change_get") return handleChangeGet(send, msg);
       if (msg.type === "browser") return handleBrowser(send, msg); // R729
+      if (msg.type === "cloud_browser") return handleCloudBrowser(send, msg); // @意图-6srgnw
       if (msg.type === "file_upload") return handleFileUpload(send, msg); // R823
       if (msg.type === "download") return handleFileDownload(send, msg); // 意图-q6kvzh
       if (msg.type === "browser_open") return handleBrowserOpen(send, msg); // R729
@@ -583,8 +678,14 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
       jobs.clear();
       picks.clear();
     },
+    /** @意图-axw6xw: 进程退出/令牌作废/被顶掉时把常驻终端全部停掉（普通断线不杀，重连还能接着用）。 */
+    closeTerminals() { terminals.closeAll(); },
     /** R729：运行器退出时关掉所有 bot 的浏览器 */
     closeBrowsers() { return browsers ? browsers.closeAll() : Promise.resolve(); },
+    /** @意图-6srgnw(2026-12-17): 订阅云电脑浏览器宿主主动推来的事件（画面帧/标签页变化/关闭）；非云电脑环境返回空操作 */
+    watchCloudBrowser(fn) { return hasCloudBrowser() ? cloudBrowserMgr().onEvent(fn) : () => {}; },
+    /** @意图-6srgnw(2026-12-17): 停运行器时让云电脑浏览器宿主关掉浏览器（尽力而为） */
+    closeCloudBrowser() { return cloudBrowserClient ? cloudBrowserClient.call("close_all", {}, { timeoutMs: 3000 }).catch(() => {}) : Promise.resolve(); },
     /** @意图-et8xeu(2026-12-14)：这台电脑上有哪些 MCP 服务端（hello / 心跳报名字；完整配置等服务器用 mcp_config 来要） */
     mcpServerNames() { return mcp.serverNames(); },
     /** @意图-et8xeu(2026-12-14)：启动时读一次 mcp.json 并盯着它变（变了发 mcp_servers_changed） */
@@ -611,6 +712,8 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
   checkNode();
   let fails = 0;
   const session = createSession(cfg, { log, pickDir, platform, file });
+  // @意图-6srgnw(2026-12-17): 云电脑浏览器的画面帧/标签页变化由宿主主动推，这里转成 WS 消息给服务器（不带 id，服务端按订阅转发给网页）
+  const stopCloudWatch = session.watchCloudBrowser((ev) => { if (ws && ws.readyState === WebSocket.OPEN) send(ws, { type: "cloud_browser_event", ...ev }); });
   void session.cleanChanges(); // R690：启动时清一次 30 天前的改动记录
   let ws = null;
   let stopped = false;
@@ -646,7 +749,15 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     }
     outbox.push({ id: msg.id, msg });
   };
-  const browserInfo = () => { try { const b = browserStatus(); return { installed: b.installed, version: b.version }; } catch { return { installed: false, version: null }; } };
+  const browserInfo = () => {
+    try {
+      // @意图-6srgnw(2026-12-17): 云电脑环境按浏览器宿主的 socket 在不在报（老镜像没有＝未安装）
+      const c = cloudBrowserStatus();
+      if (c) return { installed: c.installed, version: c.version };
+      const b = browserStatus();
+      return { installed: b.installed, version: b.version };
+    } catch { return { installed: false, version: null }; }
+  };
 
   // @意图#R839(2026-11-15): R750 的入口曾调用不存在的 runSelfUpdate，网页一点就 ReferenceError；这里真正接上 handleSelfUpdate。
   // 同时只跑一个；重复指令马上回原因，失败保留旧版，成功才停旧进程让新版接管。
@@ -701,7 +812,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
         const tail = background ? "（开机自启，在后台运行）" : "按 Ctrl-C 断开。";
         log(n ? `已连上服务器 ${cfg.server}，${n} 个 bot 选了目录。${tail}`
           : `已连上服务器 ${cfg.server}，还没有 bot 选目录：请在网页上每个 bot 的私聊里点输入框下面「我的电脑」那一行，再点「选择目录」。${tail}`);
-      } else if (msg.type === "revoked") { session.killAll(); dropResume(); log("网页上已断开这台电脑，令牌已作废。要再连，请在网页上重新拿配对码配对。"); }
+      } else if (msg.type === "revoked") { session.killAll(); session.closeTerminals(); dropResume(); log("网页上已断开这台电脑，令牌已作废。要再连，请在网页上重新拿配对码配对。"); }
       else if (msg.type === "self_update") { void runSelfUpdate(sock); }
       else {
         // R957：记下可续传的普通工具调用，断线时只攒它们的输出/结果
@@ -716,7 +827,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
       // @意图#R957(2026-11-24): 不再一断就杀活。正常/异常链路断开先保活，给宽限期等重连；
       // 停止、令牌失效、吊销、被顶掉仍照旧立即杀（不给被吊销的设备留活口）。
       const terminal = stopped || ev.code === CLOSE_BAD_TOKEN || ev.code === CLOSE_REVOKED || ev.code === CLOSE_REPLACED;
-      if (terminal) { session.killAll(); dropResume(); }
+      if (terminal) { session.killAll(); session.closeTerminals(); dropResume(); }
       else if (!resumeTimer && resumable.size) {
         resumeTimer = setTimeout(() => {
           log(`断线超过 ${resumeGraceMs / 1000} 秒没连回来，把还在跑的 ${resumable.size} 个调用停掉。`);
@@ -743,9 +854,12 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     if (stopped) return;
     stopped = true;
     session.killAll();
+    session.closeTerminals();
     session.stopMcpWatch(); // @意图-et8xeu
     dropResume(); // R957
     void session.closeBrowsers(); // R729
+    void session.closeCloudBrowser(); // @意图-6srgnw
+    try { stopCloudWatch(); } catch { /* ignore */ }
     clearInterval(beat);
     clearTimeout(retry);
     lag.stop(); // R952

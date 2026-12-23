@@ -1,6 +1,6 @@
 {
   "name": "agent-hub-runner",
-  "version": "0.18.0",
+  "version": "0.20.0",
   "description": "agent-hub 的电脑运行器：配对后让你的 bot 在这台电脑上读写授权目录里的文件、跑命令（跑命令要你在网页上批准），还能用它自己的独立浏览器",
   "type": "module",
   "bin": {
@@ -8,12 +8,14 @@
   },
   "files": [
     "runner.mjs",
+    "dir-browse.mjs",
     "ops.mjs",
     "search-ops.mjs",
     "project-context.mjs",
     "edit.mjs",
     "changes.mjs",
     "browser.mjs",
+    "cloud-browser.mjs",
     "browser-recorder.mjs",
     "tab-recorder.mjs",
     "file-upload.mjs",
@@ -23,6 +25,7 @@
     "official.mjs",
     "mcp.mjs",
     "manual.mjs",
+    "terminals.mjs",
     "oauth.bundle.mjs",
     "bin/agent-hub-runner.mjs",
     "README.md"
@@ -31,7 +34,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@vscode/ripgrep": "^1.18.0"
+    "@vscode/ripgrep": "^1.18.0",
+    "node-pty": "^1.1.0"
   },
   "scripts": {
     "test": "node --test"

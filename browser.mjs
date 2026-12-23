@@ -376,6 +376,41 @@ export function createBrowserManager({ env = process.env, log = () => {}, idleMs
     let page = currentPage(e) ?? await e.ctx.newPage();
     e.page = page;
     switch (action) {
+      // @意图-6srgnw(2026-12-17): 多标签可读可切——tabs 列标签（编号/标题/网址/当前哪个），tab_new 新开，tab_close 关掉；都给 bot 用
+      case "tabs": {
+        const pages = e.ctx.pages();
+        const cur = currentPage(e);
+        const lines = [];
+        for (let i = 0; i < pages.length; i++) {
+          const pg = pages[i];
+          const t = await pg.title().catch(() => "");
+          lines.push(`[${i}]${pg === cur ? "（当前）" : ""} ${t || "（无标题）"} — ${pg.url()}`);
+        }
+        return { kind: "text", text: `标签页（共 ${pages.length} 个，[编号] 标题 — 网址）：\n${lines.join("\n") || "（没有）"}`, url: cur?.url() ?? "", title: cur ? await cur.title().catch(() => "") : "" };
+      }
+      case "tab_new": {
+        const np = await e.ctx.newPage();
+        e.page = np;
+        if (a.url !== undefined && a.url !== null && String(a.url).trim()) {
+          const u = String(a.url).trim();
+          const full = /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : `https://${u}`;
+          if (!/^(https?|file|about|data):/i.test(full)) throw new Error(`不支持的网址：${u}`);
+          await np.goto(full, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch((err) => { if (!NAV_RACE.test(String(err?.message ?? err))) throw err; });
+        }
+        break;
+      }
+      case "tab_close": {
+        const pages = e.ctx.pages();
+        const cur = currentPage(e);
+        const idx = a.index === undefined || a.index === null ? pages.indexOf(cur) : Number(a.index);
+        const target = pages[idx];
+        if (!target) throw new Error(`没有第 ${idx} 个标签页`);
+        const wasActive = target === cur;
+        await target.close().catch(() => {});
+        const left = e.ctx.pages();
+        if (wasActive) e.page = left[left.length - 1] ?? await e.ctx.newPage();
+        break;
+      }
       case "open": {
         const url = String(a.url ?? "").trim();
         if (!url) throw new Error("open 要给 url");

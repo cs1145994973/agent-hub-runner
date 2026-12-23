@@ -269,6 +269,15 @@ describe("R729 浏览器：真 Chromium（本地测试页）", { skip: !REAL || 
     r = await m.run("bot-more", "click_ref", { ref: Number(link[1]) });
     r = await m.run("bot-more", "tab", { index: 1 });
     assert.match(String(r.url), /\/$/);
+    // @意图-6srgnw(2026-12-17) R975: 本机浏览器也支持 tabs（0 起序号）/ tab_new / tab_close
+    const tl = await m.run("bot-more", "tabs", {});
+    assert.match(text(tl), /\[0\][\s\S]*\[1\]/);
+    const tn = await m.run("bot-more", "tab_new", {});
+    assert.ok(tn.kind);
+    assert.match(text(await m.run("bot-more", "tabs", {})), /共 3 个/);
+    const tc = await m.run("bot-more", "tab_close", { index: 2 });
+    assert.ok(tc.kind);
+    assert.match(text(await m.run("bot-more", "tabs", {})), /共 2 个/);
   });
 
   it("BR12 网页自己跳转（打开时马上跳、点了以后跳）：不报错，读到的是跳到的那一页；后台模式 UA 不带 Headless", async () => {

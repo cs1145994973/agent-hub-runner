@@ -1,4 +1,5 @@
 // @意图-et8xeu(2026-12-14): B5 files 多 mcp.mjs（MCP 服务端跑在用户电脑上的那一半，runner.mjs import 它）；B3 复制的源码也带上它
+// @意图-6srgnw(2026-12-17): B5 files 多 cloud-browser.mjs（云电脑浏览器宿主客户端，runner.mjs import 它）；B3 复制的源码也带上它
 // @意图#R912(2026-11-20): B5 files 多 official.mjs + oauth.bundle.mjs（官方套餐，打包好的单文件，dependencies 仍然没有）；B3 复制的源码也带上它们
 // @意图#R745(2026-11-06): 从客户已授权目录加载项目规则并按需提供技能
 // @意图#R729(2026-11-04): B5 版本 0.2.0、files 多 browser.mjs（浏览器组件不进依赖，dependencies 仍然没有）；B3 复制的源码也带上它
@@ -53,7 +54,7 @@ describe("R664 npm 小工具的运行方式", () => {
   it("B3 文件在 node_modules 里（Windows 的 .cmd 是直接 node 这个文件）：也写 agent-hub-runner；仓库里跑 bin 写 node 相对路径", async () => {
     const pkg = path.join(tmp, "lib", "node_modules", PKG_BIN);
     mkdirSync(path.join(pkg, "bin"), { recursive: true });
-    for (const f of ["runner.mjs", "ops.mjs", "search-ops.mjs", "project-context.mjs", "edit.mjs", "changes.mjs", "browser.mjs", "browser-recorder.mjs", "tab-recorder.mjs", "file-upload.mjs", "file-download.mjs", "autostart.mjs", "search.mjs", "official.mjs", "manual.mjs", "mcp.mjs", "oauth.bundle.mjs", "package.json"]) cpSync(path.join(root, f), path.join(pkg, f)); // R982：复制清单带 manual.mjs（official.mjs import 它，缺了 ERR_MODULE_NOT_FOUND）；意图-q6kvzh：多 file-download.mjs；@意图-et8xeu：多 mcp.mjs（runner.mjs import 它）
+    for (const f of ["runner.mjs", "dir-browse.mjs", "ops.mjs", "search-ops.mjs", "project-context.mjs", "edit.mjs", "changes.mjs", "browser.mjs", "cloud-browser.mjs", "browser-recorder.mjs", "tab-recorder.mjs", "file-upload.mjs", "file-download.mjs", "autostart.mjs", "search.mjs", "official.mjs", "manual.mjs", "mcp.mjs", "oauth.bundle.mjs", "terminals.mjs", "package.json"]) cpSync(path.join(root, f), path.join(pkg, f)); // R982：复制清单带 manual.mjs（official.mjs import 它，缺了 ERR_MODULE_NOT_FOUND）；意图-q6kvzh：多 file-download.mjs；@意图-et8xeu：多 mcp.mjs（runner.mjs import 它）；@意图-6srgnw：多 cloud-browser.mjs；@意图-axw6xw：多 terminals.mjs；@意图-yscjnc：多 dir-browse.mjs
     cpSync(binFile, path.join(pkg, "bin", "agent-hub-runner.mjs"));
     const r = await run(process.execPath, [path.join(pkg, "bin", "agent-hub-runner.mjs")], { cwd: tmp });
     assert.ok(r.stdout.includes("agent-hub-runner pair <配对码>"), r.stdout);
@@ -88,9 +89,9 @@ describe("R664 npm 小工具的运行方式", () => {
     assert.deepEqual(p.bin, { [PKG_BIN]: "bin/agent-hub-runner.mjs" });
     // R982：发布清单新增 manual.mjs（手动服务商从电脑发转发分支）；自升级按 files 派生，缺它会装出残缺副本
     // 意图-q6kvzh：又加 file-download.mjs（服务器→电脑下载）
-    assert.deepEqual([...p.files].sort(), ["README.md", "autostart.mjs", "bin/agent-hub-runner.mjs", "browser-recorder.mjs", "browser.mjs", "changes.mjs", "edit.mjs", "file-download.mjs", "file-upload.mjs", "manual.mjs", "mcp.mjs", "oauth.bundle.mjs", "official.mjs", "ops.mjs", "project-context.mjs", "runner.mjs", "search-ops.mjs", "search.mjs", "tab-recorder.mjs"]);
+    assert.deepEqual([...p.files].sort(), ["README.md", "autostart.mjs", "bin/agent-hub-runner.mjs", "browser-recorder.mjs", "browser.mjs", "changes.mjs", "cloud-browser.mjs", "dir-browse.mjs", "edit.mjs", "file-download.mjs", "file-upload.mjs", "manual.mjs", "mcp.mjs", "oauth.bundle.mjs", "official.mjs", "ops.mjs", "project-context.mjs", "runner.mjs", "search-ops.mjs", "search.mjs", "tab-recorder.mjs", "terminals.mjs"]);
     assert.equal(p.engines.node, ">=22");
-    // R943：第一个依赖 @vscode/ripgrep（grep 的 rg 二进制，缺了走 node 降级）
-    assert.deepEqual(p.dependencies, { "@vscode/ripgrep": "^1.18.0" });
+    // R943：第一个依赖 @vscode/ripgrep（grep 的 rg 二进制，缺了走 node 降级）；@意图-axw6xw：node-pty（长期常驻终端 PTY）
+    assert.deepEqual(p.dependencies, { "@vscode/ripgrep": "^1.18.0", "node-pty": "^1.1.0" });
   });
 });
