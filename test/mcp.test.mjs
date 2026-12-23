@@ -2,11 +2,11 @@
 // 本地进程生命周期（起/写/关/杀/上限/退出通知）、远程 HTTP 代理（状态头/分片/取消/内网拒绝）、mcp_config 上报。
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { BLOCKED_TEXT, MAX_CHUNK_BYTES, MAX_HANDLES, bangReasonOf, createMcp, hostBlocked, isPrivateAddress, parseMcpConfig, readMcpConfig } from "../mcp.mjs";
+import { BLOCKED_TEXT, MAX_CHUNK_BYTES, MAX_HANDLES, MCP_REMOVE_CAP, bangReasonOf, createMcp, hostBlocked, isPrivateAddress, isValidMcpServerName, parseMcpConfig, readMcpConfig, removeMcpServer } from "../mcp.mjs";
 
 let base;
 let libraryDir;
@@ -238,5 +238,87 @@ describe("et8xeu mcp_config 上报", () => {
     assert.deepEqual(Object.keys(r.servers), ["fs"]);
     assert.match(r.invalid.evil, /环境变量 K/);
     rmSync(path.join(libraryDir, "mcp.json"));
+  });
+});
+
+
+// @意图-kkm286(2026-12-23): mcp_remove_server——从 mcp.json 删一条服务端（保留其它键/服务端、原子写回、600、热更新）。
+describe("kkm286 mcp_remove_server", () => {
+  const fresh = (name) => { const d = path.join(base, name); mkdirSync(d, { recursive: true }); return d; };
+
+  it("删指定一条：其它服务端与顶层键保留、权限 600、无临时文件残留、立即发 mcp_servers_changed 并更新名字缓存", async () => {
+    const dir = fresh("rm-ok");
+    const file = path.join(dir, "mcp.json");
+    writeFileSync(file, JSON.stringify({
+      $schema: "https://pi.dev/schemas/mcp.schema.json",
+      mcpServers: {
+        jianying: { command: "npx", args: ["-y", "@capcut/jianying-mcp"] },
+        keep: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer secret" } },
+      },
+      extraTop: { note: "keep me" },
+    }, null, 2) + "\n");
+    chmodSync(file, 0o600);
+    const mcp = createMcp({ libraryDir: dir, log: () => {}, platform: "darwin" });
+    await mcp.watchConfig(() => {});
+    const c = collector();
+    await mcp.onMessage({ type: "mcp_remove_server", id: "rm-1", name: "jianying" }, c.send);
+    const r = c.msgs.find((m) => m.type === "mcp_remove_server_result" && m.id === "rm-1");
+    assert.equal(r.ok, true);
+    assert.equal(r.removed, true);
+    assert.deepEqual(Object.keys(r.servers), ["keep"]);
+    assert.equal(r.servers.keep.url, "https://mcp.example.com/mcp");
+    const after = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(after.$schema, "https://pi.dev/schemas/mcp.schema.json");
+    assert.deepEqual(after.extraTop, { note: "keep me" });
+    assert.deepEqual(Object.keys(after.mcpServers), ["keep"]);
+    assert.equal(after.mcpServers.keep.headers.Authorization, "Bearer secret");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dir), ["mcp.json"]);
+    assert.deepEqual(mcp.serverNames(), ["keep"]);
+    const changed = c.msgs.find((m) => m.type === "mcp_servers_changed");
+    assert.deepEqual(changed.servers, ["keep"]);
+    mcp.stopWatch();
+  });
+
+  it("名字不存在：removed=false、文件一个字节不动、不发 changed", async () => {
+    const dir = fresh("rm-none");
+    const file = path.join(dir, "mcp.json");
+    const before = JSON.stringify({ mcpServers: { keep: { command: "x" } } }, null, 2) + "\n";
+    writeFileSync(file, before);
+    const mcp = createMcp({ libraryDir: dir, log: () => {}, platform: "darwin" });
+    const c = collector();
+    await mcp.onMessage({ type: "mcp_remove_server", id: "rm-2", name: "nope" }, c.send);
+    const r = c.msgs.find((m) => m.type === "mcp_remove_server_result");
+    assert.equal(r.ok, true);
+    assert.equal(r.removed, false);
+    assert.equal(readFileSync(file, "utf8"), before);
+    assert.equal(c.msgs.some((m) => m.type === "mcp_servers_changed"), false);
+  });
+
+  it("错误：缺文件 / JSON 坏 / 没 mcpServers / 名字非法——回明确 error，不带文件内容", async () => {
+    const miss = await removeMcpServer(fresh("rm-missing"), "a");
+    assert.equal(miss.ok, false);
+    assert.match(miss.error, /没有 mcp\.json/);
+
+    const badDir = fresh("rm-badjson");
+    writeFileSync(path.join(badDir, "mcp.json"), '{ "mcpServers": { "a": { "command": "SECRET-CONTENT"');
+    const bad = await removeMcpServer(badDir, "a");
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /不是合法的 JSON/);
+    assert.equal(bad.error.includes("SECRET-CONTENT"), false);
+
+    const noDir = fresh("rm-noservers");
+    writeFileSync(path.join(noDir, "mcp.json"), JSON.stringify({ other: 1 }));
+    const no = await removeMcpServer(noDir, "a");
+    assert.equal(no.ok, false);
+    assert.match(no.error, /没有 mcpServers/);
+
+    for (const n of ["", " a", "a\n", "a".repeat(101), 42]) {
+      assert.equal(isValidMcpServerName(n), false);
+      const r = await removeMcpServer(noDir, n);
+      assert.equal(r.ok, false);
+      assert.match(r.error, /不合法/);
+    }
+    assert.equal(MCP_REMOVE_CAP, "mcp_remove");
   });
 });

@@ -9,6 +9,8 @@ import dns from "node:dns/promises";
 
 /** hello 里报的能力位：服务器据此判断这台电脑的运行器支不支持 MCP（老运行器不报＝不支持）。 */
 export const MCP_CAP = "mcp";
+/** @意图-kkm286(2026-12-23): 新能力位——支持 mcp_remove_server（从 mcp.json 删一条服务端）；老运行器没有这个位，服务端给「升级运行器」提示。 */
+export const MCP_REMOVE_CAP = "mcp_remove";
 /** 一台电脑同时最多起几个 MCP 服务端（防滥用）。 */
 export const MAX_HANDLES = 16;
 /** 一个进程多久没有任何消息就杀掉（防僵尸）。 */
@@ -17,7 +19,7 @@ export const IDLE_TIMEOUT_MS = 30 * 60_000;
 export const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
 /** 单条转发分片的上限（WebSocket 单帧有上限）。 */
 export const MAX_CHUNK_BYTES = 256 * 1024;
-const MCP_TYPES = new Set(["mcp_spawn", "mcp_send", "mcp_close_stdin", "mcp_kill", "mcp_http", "mcp_http_abort", "mcp_config", "mcp_config_result"]);
+const MCP_TYPES = new Set(["mcp_spawn", "mcp_send", "mcp_close_stdin", "mcp_kill", "mcp_http", "mcp_http_abort", "mcp_config", "mcp_config_result", "mcp_remove_server"]);
 export const BLOCKED_TEXT = "这个地址指向本机或内网，远程 MCP 服务端只允许连公网地址";
 
 /** 这台电脑上 MCP 配置文件的固定位置：共享资料库根目录（不跟 bot 的工作目录走）。 */
@@ -116,6 +118,64 @@ export async function readMcpConfig(libraryDir) {
     if (e?.code === "ENOENT") return { servers: {}, invalid: {} };
     return { servers: {}, invalid: {}, error: `mcp.json 读不了：${e?.message ?? String(e)}` };
   }
+}
+
+/** @意图-kkm286(2026-12-23): MCP 服务端名合法性（服务器传下来的名字；不允许首尾空白、控制字符、过长）。 */
+export const MCP_SERVER_NAME_MAX = 100;
+export function isValidMcpServerName(name) {
+  return typeof name === "string" && name.length > 0 && name.length <= MCP_SERVER_NAME_MAX && name.trim() === name && !/[\u0000-\u001f\u007f]/.test(name);
+}
+
+/** 猜一下原文件的缩进（尽量原样保留格式）；猜不到用两空格。 */
+function detectIndent(raw) {
+  const m = /\n([ \t]+)"/.exec(raw);
+  return m ? m[1] : 2;
+}
+
+/**
+ * @意图-kkm286(2026-12-23): 从共享资料库根目录的 mcp.json 删掉 mcpServers[name] 这一条。
+ * 其它顶层键、其它服务端都保留；临时文件＋rename 原子写回、权限 600；name 不存在时不改文件（removed:false）。
+ * 回 { ok, removed, servers, invalid, error? }；文件不存在／JSON 坏／name 非法回明确 error，不带文件内容。
+ */
+export async function removeMcpServer(libraryDir, name) {
+  if (!isValidMcpServerName(name)) return { ok: false, removed: false, servers: {}, invalid: {}, error: "服务端名不合法" };
+  const file = mcpConfigPath(libraryDir);
+  let raw;
+  try {
+    raw = await fs.readFile(file, "utf8");
+  } catch (e) {
+    if (e?.code === "ENOENT") return { ok: false, removed: false, servers: {}, invalid: {}, error: "这台电脑的共享资料库里没有 mcp.json" };
+    return { ok: false, removed: false, servers: {}, invalid: {}, error: `mcp.json 读不了：${e?.message ?? String(e)}` };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return { ok: false, removed: false, servers: {}, invalid: {}, error: "mcp.json 不是合法的 JSON" }; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, removed: false, servers: {}, invalid: {}, error: "mcp.json 顶层不是对象" };
+  const list = parsed.mcpServers;
+  if (!list || typeof list !== "object" || Array.isArray(list)) return { ok: false, removed: false, servers: {}, invalid: {}, error: "mcp.json 里没有 mcpServers" };
+  if (!Object.prototype.hasOwnProperty.call(list, name)) {
+    const cfg = parseMcpConfig(parsed);
+    return { ok: true, removed: false, servers: cfg.servers, invalid: cfg.invalid };
+  }
+  delete list[name];
+  const indent = detectIndent(raw);
+  const trailing = raw.endsWith("\n") ? "\n" : "";
+  const nextText = `${JSON.stringify(parsed, null, indent)}${trailing}`;
+  const tmp = path.join(path.dirname(file), `.mcp.json.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  try {
+    const fh = await fs.open(tmp, "wx", 0o600);
+    try {
+      await fh.writeFile(nextText, "utf8");
+      await fh.sync().catch(() => {});
+    } finally { await fh.close(); }
+    await fs.chmod(tmp, 0o600).catch(() => {});
+    await fs.rename(tmp, file);
+    await fs.chmod(file, 0o600).catch(() => {});
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    return { ok: false, removed: false, servers: {}, invalid: {}, error: `写回 mcp.json 失败：${e?.message ?? String(e)}` };
+  }
+  const after = parseMcpConfig(parsed);
+  return { ok: true, removed: true, servers: after.servers, invalid: after.invalid };
 }
 
 /** 给日志看的地址：只留协议和主机，路径与查询串（可能带凭证）不带。 */
@@ -256,6 +316,12 @@ export function createMcp({ libraryDir, log = () => {}, platform = process.platf
       if (msg.type === "mcp_http") return handleHttp(msg, send);
       if (msg.type === "mcp_http_abort") { jobs.get(msg.id)?.abort(); jobs.delete(msg.id); return undefined; }
       if (msg.type === "mcp_config") return readNow().then((cfg) => send({ type: "mcp_config_result", id: msg.id, ok: true, servers: cfg.servers, invalid: cfg.invalid, ...(cfg.error ? { error: cfg.error } : {}) }));
+      // @意图-kkm286(2026-12-23): 卸载——删 mcp.json 里一条；成功删了才更新名字缓存并立即发 mcp_servers_changed（watcher 之后还会触发一次，幂等）。
+      if (msg.type === "mcp_remove_server") return removeMcpServer(libraryDir, msg.name).then((r) => {
+        if (r.ok) names = Object.keys(r.servers ?? {});
+        send({ type: "mcp_remove_server_result", id: msg.id, ...r });
+        if (r.ok && r.removed) send({ type: "mcp_servers_changed", servers: [...names] });
+      });
       return undefined;
     },
     /** 通用 abort：取消这一次的 HTTP 代理。 */

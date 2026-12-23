@@ -172,6 +172,13 @@ await withTabRecorder({ output: "game.mp4", audio: true }, async ({ page, start 
 - 要长期跑的服务请用长期终端（主 bot 会话的 `terminal_open`），不要用跑命令。
 - Windows 暂时不清理（没有负进程组，父进程退出后找不到那棵树）。
 
+## 卸载 MCP 服务端（0.21.0 起）
+
+- 服务器可以发 `mcp_remove_server`（`{ id, name }`）：运行器读共享资料库根目录的 `mcp.json`，只删掉 `mcpServers[name]` 这一条，其它顶层键、其它服务端原样保留；用临时文件＋rename 原子写回、权限保持 600；名字不在文件里时不动文件（`removed: false`）。
+- 回 `mcp_remove_server_result`（`{ id, ok, removed, servers, invalid, error? }`）；文件不存在、JSON 坏了、没有 `mcpServers`、名字非法都回明确错误，不带文件内容；删成功后立刻更新名字缓存并发 `mcp_servers_changed`（watcher 之后仍会触发）。
+- hello 的 `caps` 多报一个 `mcp_remove` 能力位；没有这个位的老运行器，服务端会提示「运行器太旧，不支持卸载」。
+- 只改 `mcp.json`，不删电脑上的 npm 包或程序文件。
+
 ## 安全提示
 
 - 别把放着密钥、令牌的文件夹授权出去：bot 在授权文件夹里读、写、改文件不用你批准。

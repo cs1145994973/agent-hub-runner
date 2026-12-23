@@ -34,7 +34,7 @@ import { searchWeb, cleanSearchConfig, searchConfigStatus } from "./search.mjs";
 import { uploadLocalFile } from "./file-upload.mjs"; // R823
 import { downloadToLibrary } from "./file-download.mjs"; // 意图-q6kvzh
 import { createOfficial } from "./official.mjs"; // R912
-import { createMcp, MCP_CAP } from "./mcp.mjs"; // @意图-et8xeu(2026-12-14)：MCP 服务端跑在用户电脑上的那一半
+import { createMcp, MCP_CAP, MCP_REMOVE_CAP } from "./mcp.mjs"; // @意图-et8xeu(2026-12-14)：MCP 服务端跑在用户电脑上的那一半
 import { autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
 import { browseDirectory } from "./dir-browse.mjs"; // @意图-yscjnc(2026-12-21): 网页版目录浏览器——只读列目录
 
@@ -790,7 +790,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
         if (ws !== sock) return;
         send(sock, { type: "hello", version: PROTOCOL_VERSION, device_id: cfg.device_id, token: cfg.token, bot_dirs: session.botDirs, library_dir: libraryDir(),
           name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, autostart_version: autostartVersion, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true,
-          caps: [MCP_CAP], mcp_servers: session.mcpServerNames() }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本；@意图-et8xeu：caps 能力位与 MCP 服务端名字
+          caps: [MCP_CAP, MCP_REMOVE_CAP], mcp_servers: session.mcpServerNames() }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本；@意图-et8xeu：caps 能力位与 MCP 服务端名字
       });
       beat = setInterval(() => send(sock, { type: "ping", browser: browserInfo(), mcp_servers: session.mcpServerNames() }), HEARTBEAT_MS); // @意图-et8xeu：心跳也报一次名字
     });
