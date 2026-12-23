@@ -25,8 +25,11 @@ export const MAX_PAGE_TEXT = 2000;
 /** 后台模式的页面大小（截图就是这么大） */
 export const HEADLESS_VIEWPORT = { width: 1280, height: 800 };
 
-export const browserPkgDir = (env = process.env) => path.join(runnerHome(env), "browser");
-export const browsersDir = (env = process.env) => path.join(runnerHome(env), "browsers");
+// @意图-zze7p2(2026-12-23): 多平台共用一份浏览器程序本体（browser/、browsers/，约 500MB）；登录资料（browser-profiles/）和录像按各平台自己的 home 分开。
+//   AGENT_RUNNER_SHARED_HOME 由总管/平台环境设为共享根 home；旧的单配置用法不设这个变量，仍就是 runnerHome(env)。
+export const browserProgramHome = (env = process.env) => env.AGENT_RUNNER_SHARED_HOME || runnerHome(env);
+export const browserPkgDir = (env = process.env) => path.join(browserProgramHome(env), "browser");
+export const browsersDir = (env = process.env) => path.join(browserProgramHome(env), "browsers");
 export const profilesDir = (env = process.env) => path.join(runnerHome(env), "browser-profiles");
 
 /** 装浏览器的命令（提示里用） */

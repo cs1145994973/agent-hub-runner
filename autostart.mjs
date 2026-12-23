@@ -27,7 +27,7 @@ export const THROTTLE_S = 10;
 //   这个兜底现在只能对应「测试互拷」和「手改过的包」两种情形。一旦测试改成自建临时包、不再 import 它
 //   （真期待：下一步就把 test/self-update-process.test.mjs 改成读 files），它就彻底没人用，那时删掉。
 //   在那之前它是防御性兜底，不是第二份真源：filesToCopy 有可用 files 时绝不读它。
-export const COPY_FILES = ["runner.mjs", "ops.mjs", "search-ops.mjs", "project-context.mjs", "edit.mjs", "changes.mjs", "browser.mjs", "browser-recorder.mjs", "tab-recorder.mjs", "file-upload.mjs", "autostart.mjs", "search.mjs", "official.mjs", "oauth.bundle.mjs", "package.json"]; // search.mjs：R751 联网搜索；official.mjs + oauth.bundle.mjs：R912 官方套餐；search-ops.mjs：R943 grep/find/ls
+export const COPY_FILES = ["runner.mjs", "profiles.mjs", "supervisor.mjs", "ops.mjs", "search-ops.mjs", "project-context.mjs", "edit.mjs", "changes.mjs", "browser.mjs", "browser-recorder.mjs", "tab-recorder.mjs", "file-upload.mjs", "autostart.mjs", "search.mjs", "official.mjs", "oauth.bundle.mjs", "package.json"]; // search.mjs：R751 联网搜索；official.mjs + oauth.bundle.mjs：R912 官方套餐；search-ops.mjs：R943 grep/find/ls
 /**
  * R977：要复制的文件清单——读来源包自己的 package.json `files`（npm 发布时声明的就是这些），
  * 外加 package.json 本身；来源没有可用的 files 时退回 COPY_FILES。根目录下的子目录（如 bin/）保留结构。
@@ -367,6 +367,131 @@ export async function autostartStatusWindows({ configFile, env = process.env, sc
     out.loaded = true;
     const row = r.stdout.split(/\r?\n/).find((l) => l.includes(name));
     if (row && /running/i.test(row)) out.pid = 0; // 计划任务查不到进程号，0 表示在跑但不知道是哪个
+  }
+  return out;
+}
+
+// @意图-zze7p2(2026-12-23): 多平台的总管开机自启——只装这一个（com.agenthub.runner.supervisor），不再每平台一个；
+//   旧单配置的自启（LABEL / 非默认配置带后缀）一字不动，兼容回归不碰。
+export const SUPERVISOR_LABEL = `${LABEL}.supervisor`;
+export const SUPERVISOR_TASK = `${TASK_PREFIX}-Supervisor`;
+export const supervisorLogFile = (env = process.env) => path.join(runnerHome(env), "logs", "supervisor.log");
+export const supervisorPlistPath = (env = process.env) => path.join(launchAgentsDir(env), `${SUPERVISOR_LABEL}.plist`);
+export const supervisorTaskCmdFor = (env = process.env) => path.join(runnerHome(env), "bin", `start-${SUPERVISOR_TASK}.cmd`);
+
+/** 开启总管开机自启（Mac）：复制自己、写一个 plist（runner.mjs supervisor）、加载后马上起一个总管。 */
+export async function autostartOnSupervisor({ version, srcDir, execPath = process.execPath, env = process.env, launchctl, platform = process.platform, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  launchctl ??= (a) => runLaunchctl(a, env);
+  if (platform !== "darwin") throw new Error(ONLY_MAC);
+  const script = installCopy({ srcDir, version, env });
+  const node = pickNode(execPath);
+  const log = supervisorLogFile(env);
+  mkdirSync(path.dirname(log), { recursive: true, mode: 0o700 });
+  const vars = { AGENT_RUNNER_LAUNCHD: "1", PATH: cleanPath(env.PATH), LANG: env.LANG || "en_US.UTF-8" };
+  if (env.AGENT_RUNNER_HOME) vars.AGENT_RUNNER_HOME = env.AGENT_RUNNER_HOME;
+  const plist = supervisorPlistPath(env);
+  mkdirSync(path.dirname(plist), { recursive: true });
+  writeFileSync(plist, plistXml({ label: SUPERVISOR_LABEL, args: [node, script, "supervisor"], env: vars, log }), { mode: 0o644 });
+  await launchctl(["bootout", `gui/${uid()}/${SUPERVISOR_LABEL}`]);
+  let r;
+  for (let i = 0; i < 2; i++) {
+    if (i) await sleep(1000);
+    await launchctl(["enable", `gui/${uid()}/${SUPERVISOR_LABEL}`]);
+    r = await launchctl(["bootstrap", `gui/${uid()}`, plist]);
+    if (r.code === 0) break;
+  }
+  if (r.code !== 0) throw new Error(bootstrapHelp(SUPERVISOR_LABEL, `launchctl bootstrap 失败：${(r.stderr || r.stdout).trim() || r.code}`));
+  return { label: SUPERVISOR_LABEL, plist, script, node, log };
+}
+
+export async function autostartOffSupervisor({ env = process.env, launchctl }) {
+  launchctl ??= (a) => runLaunchctl(a, env);
+  const plist = supervisorPlistPath(env);
+  const wasOn = existsSync(plist);
+  rmSync(plist, { force: true });
+  await launchctl(["bootout", `gui/${uid()}/${SUPERVISOR_LABEL}`]);
+  return { wasOn };
+}
+
+export async function autostartStatusSupervisor({ env = process.env, launchctl, platform = process.platform }) {
+  launchctl ??= (a) => runLaunchctl(a, env);
+  const plist = supervisorPlistPath(env);
+  const out = { supported: platform === "darwin", installed: existsSync(plist), loaded: false, pid: null, version: null, label: SUPERVISOR_LABEL, plist, log: supervisorLogFile(env), problems: [] };
+  if (!out.supported) return out;
+  if (out.installed) {
+    const xml = readFileSync(plist, "utf8");
+    const args = [...(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml)?.[1] ?? "").matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
+    if (args[0] && !existsSync(args[0])) out.problems.push(`找不到 node：${args[0]}（换过 Node 的装法？重新运行 autostart on）`);
+    if (args[1] && !existsSync(args[1])) out.problems.push(`找不到运行器副本：${args[1]}（重新运行 autostart on）`);
+    out.version = copyVersionOf(args[1], env);
+  }
+  const r = await launchctl(["print", `gui/${uid()}/${SUPERVISOR_LABEL}`]);
+  if (r.code === 0) {
+    out.loaded = true;
+    const m = /\bpid = (\d+)/.exec(r.stdout);
+    if (m) out.pid = Number(m[1]);
+  }
+  return out;
+}
+
+/** Windows 总管自启：一个计划任务跑 runner.mjs supervisor（包装脚本按退出码非 0 循环重跑，同旧版）。 */
+export function supervisorTaskCmdText({ node, binDir, log }) {
+  return [
+    "@echo off",
+    "setlocal EnableDelayedExpansion",
+    "set AGENT_RUNNER_LAUNCHD=1",
+    ":loop",
+    "set /p VER=<\"" + binDir + "\\current.txt\"",
+    "\"" + node + "\" \"" + binDir + "\\!VER!\\runner.mjs\" supervisor >> \"" + log + "\" 2>&1",
+    "if %ERRORLEVEL%==0 goto end",
+    "timeout /t 10 /nobreak > nul",
+    "goto loop",
+    ":end",
+    "",
+  ].join("\r\n");
+}
+
+export async function autostartOnSupervisorWindows({ version, srcDir, execPath = process.execPath, env = process.env, schtasks }) {
+  schtasks ??= (a) => runSchtasks(a, env);
+  const script = installCopy({ srcDir, version, env, platform: "win32" });
+  const node = pickNode(execPath);
+  const log = supervisorLogFile(env);
+  mkdirSync(path.dirname(log), { recursive: true });
+  const cmd = supervisorTaskCmdFor(env);
+  writeFileSync(cmd, supervisorTaskCmdText({ node, binDir: path.join(runnerHome(env), "bin"), log }));
+  const user = env.USERNAME;
+  if (!user) throw new Error("开机自启没设成：读不到当前用户名");
+  const args = ["/create", "/tn", SUPERVISOR_TASK, "/tr", cmd, "/sc", "onlogon", "/ru", user, "/rl", "limited", "/f"];
+  const r = await schtasks(args);
+  if (r.code !== 0) throw new Error(`开机自启没设成：计划任务创建失败（${(r.stderr || r.stdout).trim() || r.code}）`);
+  const ps = `$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName ${psQuote(SUPERVISOR_TASK)} -Settings $s | Out-Null`;
+  await new Promise((resolve) => execFile("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], () => resolve()));
+  await schtasks(["/run", "/tn", SUPERVISOR_TASK]);
+  return { task: SUPERVISOR_TASK, cmd, node, script, log };
+}
+
+export async function autostartOffSupervisorWindows({ env = process.env, schtasks }) {
+  schtasks ??= (a) => runSchtasks(a, env);
+  const cmd = supervisorTaskCmdFor(env);
+  const wasOn = existsSync(cmd);
+  await schtasks(["/end", "/tn", SUPERVISOR_TASK]);
+  await schtasks(["/delete", "/tn", SUPERVISOR_TASK, "/f"]);
+  rmSync(cmd, { force: true });
+  return { wasOn };
+}
+
+export async function autostartStatusSupervisorWindows({ env = process.env, schtasks }) {
+  schtasks ??= (a) => runSchtasks(a, env);
+  const cmd = supervisorTaskCmdFor(env);
+  const out = { supported: true, installed: existsSync(cmd), loaded: false, pid: null, version: null, task: SUPERVISOR_TASK, cmd, log: supervisorLogFile(env), problems: [] };
+  if (out.installed) {
+    try { const v = readFileSync(path.join(runnerHome(env), "bin", "current.txt"), "utf8").trim(); out.version = COPY_VERSION_RE.test(v) ? v : null; } catch { /* 保持 null */ }
+  }
+  const r = await schtasks(["/query", "/tn", SUPERVISOR_TASK, "/fo", "csv"]);
+  if (r.code === 0) {
+    out.loaded = true;
+    const row = r.stdout.split(/\r?\n/).find((l) => l.includes(SUPERVISOR_TASK));
+    if (row && /running/i.test(row)) out.pid = 0;
   }
   return out;
 }

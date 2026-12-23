@@ -18,7 +18,7 @@
 // 配对后长期令牌和授权目录存在 ~/.agent-runner/config.json（权限 600）；目录只能由你在本机窗口里选，服务器只能叫你弹窗、定不了目录。
 // （R639 时目录是一台电脑一个、配对时还能 --dir；R640 起换成每个 bot 一个，老配置里的单一 dir 读到直接忽略。）
 // start 在终端前台运行，主动用 WebSocket 连服务器；按 Ctrl-C 立刻断开。没有沙箱。（R666 起有开机自启、npx 用法。）
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -35,8 +35,11 @@ import { uploadLocalFile } from "./file-upload.mjs"; // R823
 import { downloadToLibrary } from "./file-download.mjs"; // 意图-q6kvzh
 import { createOfficial } from "./official.mjs"; // R912
 import { createMcp, MCP_CAP, MCP_REMOVE_CAP } from "./mcp.mjs"; // @意图-et8xeu(2026-12-14)：MCP 服务端跑在用户电脑上的那一半
-import { autostartOff, autostartOffWindows, autostartOn, autostartOnWindows, autostartStatus, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
+import { autostartOff, autostartOffWindows, autostartOn, autostartOnSupervisor, autostartOnSupervisorWindows, autostartOnWindows, autostartOffSupervisor, autostartOffSupervisorWindows, autostartStatus, autostartStatusSupervisor, autostartStatusSupervisorWindows, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
 import { browseDirectory } from "./dir-browse.mjs"; // @意图-yscjnc(2026-12-21): 网页版目录浏览器——只读列目录
+// @意图-zze7p2(2026-12-23): 多平台（king 12-23 16:25 选 B）：platforms/<id>/ 一份平台档案 + 一个总管带多个子运行器。
+import { clearPlatformExitReason, configuredPlatforms, hasConfiguredPlatforms, listPlatforms, platformEnvFor, platformLockFile, platformStoppedMarker, readPlatformExitReason, validatePlatformId } from "./profiles.mjs";
+import { markPlatformStopped, platformStatuses, runSupervisor, stopPlatformProcess, stopSupervisorAndChildren, supervisorStatus, unmarkPlatformStopped, waitSupervisorHolder } from "./supervisor.mjs";
 
 export const PROTOCOL_VERSION = 4; // R773：remove_binding（软删除 bot 时解除本机目录绑定）；R912：官方套餐登录 / 模型请求转发
 /** npm 包名，也是装好后的命令名 */
@@ -131,6 +134,12 @@ export function parseArgs(argv) {
     else if (a === "--no-autostart") out.autostart = false;
     else if (a === "--purge") out.purge = true;
     else if (a === "--replace") out.replace = true;
+    else if (a === "--platform") {
+      const v = rest[++i];
+      if (v === undefined) throw new Error("--platform 后面要跟平台标识（例如 dev）");
+      out.platform = v;
+    }
+    else if (a.startsWith("--platform=")) out.platform = a.slice("--platform=".length);
     else if (a.startsWith("--")) throw new Error(`不认识的参数 ${a}`);
     else out.positional.push(a);
   }
@@ -249,7 +258,7 @@ export async function checkDir(dir) {
 // @意图#R636(2026-10-27): 配对码一次性、5 分钟有效（服务器判断）；授权目录先换成真实路径再存
 // @意图#R666(2026-10-29): 配对码可以写成「码@服务器」（code 里带 @ 时拆开，见 parsePairTarget；显式给了 server 就用 server）；15 秒超时；
 // 连不上、服务器回错都翻成大白话（explainNetError / explainPairFailure）；缺码的提示不再写 runner.mjs
-export async function pair({ code, dir, server, name = os.hostname(), timeoutMs = PAIR_TIMEOUT_MS, replace = false }, file = configPath()) {
+export async function pair({ code, dir, server, name = os.hostname(), timeoutMs = PAIR_TIMEOUT_MS, replace = false, platform: platformId = null }, file = configPath()) {
   const existing = existsSync(file) ? loadConfig(file) : null;
   const target = parsePairTarget(code, server);
   if (existing?.token && existing.server && existing.server !== target.server && !replace) {
@@ -270,8 +279,30 @@ export async function pair({ code, dir, server, name = os.hostname(), timeoutMs 
   let body = null;
   try { body = JSON.parse(text); } catch { body = null; }
   if (r.status !== 201 || !body || typeof body.token !== "string") throw new Error(explainPairFailure(r.status, body));
-  saveConfig({ server: t.server, device_id: body.device_id, token: body.token, name, bot_dirs: {} }, file);
+  const cfg = { server: t.server, device_id: body.device_id, token: body.token, name, bot_dirs: {} };
+  if (platformId) cfg.platform = validatePlatformId(platformId); // @意图-zze7p2: 多平台档案才写 platform；旧单配置不加字段
+  saveConfig(cfg, file);
   return { deviceId: body.device_id, file, server: t.server, dirIgnored: dir !== undefined && dir !== null && dir !== "" };
+}
+
+// @意图-zze7p2(2026-12-23): 总管带起的子运行器收到 self_update 时，不自作主张各装各的：交给总管统一更新一次，
+//   总管回 supervisor_update_result（同一 id）。返回 { ok, version?, error? }。
+export function requestSupervisorUpdate({ timeoutMs = 180_000 } = {}) {
+  return new Promise((resolve) => {
+    if (process.env.AGENT_RUNNER_SUPERVISED !== "1" || typeof process.send !== "function") { resolve({ ok: false, error: "不在总管下，不能向总管要升级" }); return; }
+    const id = `upd-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    let finished = false;
+    const cleanup = () => { clearTimeout(timer); process.off("message", onMsg); };
+    const onMsg = (m) => {
+      if (!m || m.type !== "supervisor_update_result" || m.id !== id) return;
+      finished = true; cleanup(); resolve(m);
+    };
+    const timer = setTimeout(() => { if (!finished) { cleanup(); resolve({ ok: false, error: "总管升级超时" }); } }, timeoutMs);
+    timer.unref?.();
+    process.on("message", onMsg);
+    try { process.send({ type: "supervisor_update", id }); }
+    catch (e) { cleanup(); resolve({ ok: false, error: e?.message ?? String(e) }); }
+  });
 }
 
 const isLoopback = (h) => h === "localhost" || /^127\./.test(h) || h === "[::1]" || h === "::1";
@@ -769,6 +800,14 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
     }
     updating = true;
     try {
+      // @意图-zze7p2(2026-12-23): 多平台子运行器的升级交给总管统一做（不自装自拉）；总管会停掉全部子进程换新版本。
+      if (process.env.AGENT_RUNNER_SUPERVISED === "1" && typeof process.send === "function") {
+        const r = await requestSupervisorUpdate();
+        const ok = r?.ok === true;
+        send(sock, { type: "self_update_result", ok, ...(ok ? { version: r.version } : { error: r?.error ?? "升级失败" }) });
+        if (ok) log(`已交给总管升级到 ${r.version}，总管会重启各平台子进程`);
+        return;
+      }
       const quit = await handleSelfUpdate({ file, platform, selfUpdate: selfUpdateFn ?? selfUpdate, log }, (m) => send(sock, m));
       if (quit) stop();
     } catch (e) {
@@ -901,6 +940,8 @@ export function takeLock(file = configPath(), { pid = process.pid, launchd = pro
 // @意图#R725(2026-11-03): Windows 被断开时也关掉计划任务，不然下次登录又白起一次
 /** 被网页断开 / 令牌失效后把这份配置的开机自启关掉（不然每次登录都白起一次）；不是 Mac / Windows、没开都不要紧 */
 async function autostartOffQuietly(file, deps) {
+  // @意图-zze7p2: 总管带起的子运行器被断开时不能去删总管/别的平台的自启；只总管自己管自启。
+  if (process.env.AGENT_RUNNER_SUPERVISED === "1") return false;
   const platform = deps.platform ?? process.platform;
   if (platform !== "darwin" && platform !== "win32") return false;
   try {
@@ -1154,16 +1195,95 @@ const usage = (prog) => `用法：
   ${prog} pair <配对码>@<服务器地址> [--no-start] [--autostart | --no-autostart]
     （网页上「我的电脑」里复制的就是这一条；配完直接连上，Mac 上会问要不要开机自动连上；--no-start 只配对不连）
     （老写法 ${prog} pair <配对码> --server <地址> 也能用）
-  ${prog} start              连上服务器（终端窗口别关；Ctrl-C 断开）
-  ${prog} stop               停掉在跑的运行器
-  ${prog} status             看配置、各 bot 的目录、在不在跑、开机自启
-  ${prog} set-dir <bot_id> <路径>   直接指定这个 bot 的授权目录（和网页上点「选择目录」走同一套检查；弹窗弹不出来时用）
-  ${prog} autostart on|off|status   开机自启（Mac 用 launchd，Windows 用计划任务；on 也用来升级到新版本）
+  ${prog} pair <配对码>@<服务器地址> --platform <平台标识> [--no-start] [--replace]
+    多平台：每一份平台档案配一个平台（platforms/<标识>/），彼此不共用配置和资料；不同平台可各连不同服务器
+  ${prog} start [--platform <平台标识>]   平台档案存在时起总管（带起所有平台子进程）；不存在的旧单配置仍照旧连服务器
+  ${prog} stop [--platform <平台标识>]    停总管及全部平台子进程（带 --platform 只停用那一个平台）
+  ${prog} status [--platform <平台标识>]  看配置、各 bot 的目录、在不在跑、开机自启（多平台看总管和各平台）
+  ${prog} platforms          列出所有平台档案（服务器、运行状态）
+  ${prog} set-dir [--platform <平台标识>] <bot_id> <路径>   直接指定这个 bot 的授权目录（和网页上点「选择目录」走同一套检查；弹窗弹不出来时用）
+  ${prog} autostart on|off|status   开机自启（Mac 用 launchd，Windows 用计划任务；多平台只装一个总管自启）
   ${prog} uninstall [--purge]       关掉自启、删掉本地副本和日志（--purge 连配置一起删）
-  ${prog} browser install    装 bot 专用的浏览器（playwright-core + 一只独立的 Chromium，约 200MB，先官方源、失败换国内镜像）
-  ${prog} browser status     看浏览器装没装
+  ${prog} browser [--platform <平台标识>] install    装 bot 专用的浏览器（playwright-core + 一只独立的 Chromium，约 200MB，先官方源、失败换国内镜像）
+  ${prog} browser [--platform <平台标识>] status     看浏览器装没装（浏览器程序本体多平台共用一份）
   ${prog} --version
 目录请连上后在网页上每个 bot 的私聊里点输入框下面「我的电脑」那一行选，Mac / Windows 上会弹窗让你选。`;
+
+// @意图-zze7p2(2026-12-23): 多平台模式的公共动作（只在没有 --platform 改变 process.env 时用 rootEnv）。
+function printPlatformsStatus(rootEnv = process.env) {
+  const rep = platformStatuses(rootEnv);
+  const sup = rep.supervisor;
+  console.log(`总管：${sup.running ? `在跑（进程 ${sup.pid}${sup.version ? `，版本 ${sup.version}` : ""}）` : "没在跑"}`);
+  if (!rep.platforms.length) {
+    console.log("还没有平台档案。配对：agent-hub-runner pair <配对码>@<地址> --platform <平台标识>（例如 dev）");
+    return rep;
+  }
+  for (const p of rep.platforms) {
+    const cfgPart = p.configured
+      ? `服务器 ${p.server ?? "?"}${p.name ? `，电脑名 ${p.name}` : ""}${p.deviceId ? `，设备 ${p.deviceId}` : ""}`
+      : "还没配对";
+    const runPart = p.stopped ? "已手动停用（start --platform 恢复）"
+      : p.running ? `在跑（进程 ${p.pid}${p.lockVersion ? `，版本 ${p.lockVersion}` : ""}）`
+        : p.exitReason ? `已退出：${p.exitReason.message ?? "子进程正常退出，需重新配对或 start --platform 恢复"}`
+          : "没在跑";
+    console.log(`- ${p.id}：${cfgPart}；${runPart}`);
+  }
+  return rep;
+}
+
+function printPlatformStatus(id, ctx) {
+  const file = configPath();
+  let cfg = null;
+  try { cfg = loadConfig(file); } catch { /* 没配对 */ }
+  const stopped = existsSync(platformStoppedMarker(id, ctx.rootEnv));
+  const exitReason = readPlatformExitReason(id, ctx.rootEnv);
+  const l = readLock(file);
+  const running = !!(l && pidAlive(l.pid));
+  const nowText = stopped ? "已手动停用（start --platform 恢复）" : running ? `在跑（进程 ${l.pid}${l.launchd ? "，总管带起" : ""}）` : exitReason ? `已退出：${exitReason.message ?? "子进程正常退出，需重新配对或 start --platform 恢复"}` : "没在跑";
+  if (!cfg) {
+    console.log(`平台 ${id}：还没配对（${file}）。配对：${progName()} pair <配对码>@<服务器地址> --platform ${id}`);
+    return;
+  }
+  console.log(`平台：${id}\n服务器：${cfg.server}\n设备：${cfg.device_id}\n运行器版本：${RUNNER_VERSION}\n现在：${nowText}\n配置文件：${file}`);
+}
+
+async function turnSupervisorAutostartOn(prog, deps = {}, env = process.env) {
+  const say = deps.log ?? ((s) => console.log(`[${stamp()}] ${s}`));
+  await stopSupervisorAndChildren(env);
+  const platform = deps.platform ?? process.platform;
+  const r = platform === "win32"
+    ? await autostartOnSupervisorWindows({ version: RUNNER_VERSION, srcDir: here(), execPath: deps.execPath, schtasks: deps.schtasks, env })
+    : await autostartOnSupervisor({ version: RUNNER_VERSION, srcDir: here(), execPath: deps.execPath, launchctl: deps.launchctl, platform, env });
+  const got = await (deps.waitSupervisor ?? waitSupervisorHolder)({ env, version: RUNNER_VERSION });
+  if (!got) {
+    say(`总管开机自启已经装好（${RUNNER_VERSION}），但等了 10 秒总管还没起来。看日志：${r.log}\n过一会儿可以再运行一次：${prog} autostart on`);
+    return r;
+  }
+  const where = platform === "win32" ? "这台电脑" : "这台 Mac";
+  say(`已设总管开机自启：以后登录${where}会自动拉起总管，各平台子进程由总管带起，不用开终端。\n日志：${r.log}\n关掉开机自启：${prog} autostart off`);
+  return r;
+}
+
+async function runSupervisorForeground(prog, deps = {}, env = process.env) {
+  const say = deps.log ?? ((s) => console.log(`[${stamp()}] ${s}`));
+  const sup = (deps.runSupervisor ?? runSupervisor)({
+    env, version: RUNNER_VERSION, runnerScript: deps.runnerScript ?? fileURLToPath(import.meta.url),
+    platform: deps.platform ?? process.platform, spawnFn: deps.spawn, scanMs: deps.scanMs, restartBaseMs: deps.restartBaseMs, restartMaxMs: deps.restartMaxMs,
+    selfUpdate: deps.selfUpdate ?? selfUpdate, switchCurrent: deps.switchCurrent ?? switchCurrent, log: say,
+  });
+  if (sup.alreadyRunning) { console.log(`总管已经在后台跑着。要停：${prog} stop`); return sup; }
+  const quit = () => { void sup.stop(); };
+  process.once("SIGINT", quit);
+  process.once("SIGTERM", quit);
+  try {
+    const why = await sup.done;
+    say(why === "stopped" ? "总管已停（各平台子进程也停了）。" : why === "self-updated" ? "总管已升级，交给新总管继续。" : "总管结束。");
+  } finally {
+    process.off("SIGINT", quit);
+    process.off("SIGTERM", quit);
+  }
+  return sup;
+}
 
 // @意图#R729(2026-11-04): 新命令 browser install | status（装 bot 专用浏览器、看装没装）
 // @意图#R666(2026-10-29): pair 默认配完直接 start（--no-start 只配对）；配完按 decideAutostart 问 / 提示 / 开启开机自启，开了就不在前台跑；
@@ -1171,32 +1291,90 @@ const usage = (prog) => `用法：
 // @意图#R664(2026-10-29): 导出给 bin/agent-hub-runner.mjs 调；用法和「现在运行：… start」里的命令名用 progName（装好的 agent-hub-runner，仓库里 node 写法）
 // @意图#R663(2026-10-29): pair --start 配对成功后直接进 start（二甲）；提示里「我的电脑」改成在私聊输入框下面那一行点开（R663 挪了位置）；不带 --start 照旧提示再运行 start（R666 起默认就 start，--no-start 才提示）
 // @意图#R640(2026-10-27): pair 带 --dir 只提示不报错；status 列出每个 bot 的目录；用法文字去掉 --dir
+// @意图-zze7p2(2026-12-23): 主入口：带 --platform 时临时切到该平台档案的 home/config（并在 finally 还原）；不带时走旧单平台或总管模式。
 export async function main(argv, prog = progName(), deps = {}) {
   checkNode();
   const a = parseArgs(argv);
+  const rootEnv = { ...process.env };
+  const platformId = a.platform !== undefined ? validatePlatformId(a.platform) : null;
+  if (platformId) {
+    const keys = ["AGENT_RUNNER_HOME", "AGENT_RUNNER_CONFIG", "AGENT_RUNNER_SHARED_HOME", "AGENT_RUNNER_PLATFORM"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const pe = platformEnvFor(platformId, rootEnv);
+    process.env.AGENT_RUNNER_HOME = pe.AGENT_RUNNER_HOME;
+    process.env.AGENT_RUNNER_CONFIG = pe.AGENT_RUNNER_CONFIG;
+    process.env.AGENT_RUNNER_SHARED_HOME = pe.AGENT_RUNNER_SHARED_HOME;
+    process.env.AGENT_RUNNER_PLATFORM = pe.AGENT_RUNNER_PLATFORM;
+    try { return await runCli(a, prog, deps, { platformId, rootEnv }); }
+    finally {
+      for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    }
+  }
+  const platformMode = hasConfiguredPlatforms(rootEnv) || supervisorStatus(rootEnv).running;
+  return runCli(a, prog, deps, { platformId: null, rootEnv, platformMode });
+}
+
+async function runCli(a, prog, deps = {}, ctx = {}) {
   const platform = deps.platform ?? process.platform;
+  const platformId = ctx.platformId ?? null;
+  const rootEnv = ctx.rootEnv ?? process.env;
+  const platformMode = ctx.platformMode === true;
   if (a.cmd === "pair") {
-    const r = await pair({ code: a.positional[0], dir: a.dir, server: a.server, name: a.name ?? os.hostname(), replace: a.replace === true });
+    const r = await pair({ code: a.positional[0], dir: a.dir, server: a.server, name: a.name ?? os.hostname(), replace: a.replace === true, platform: platformId });
     if (r.dirIgnored) console.log(PAIR_DIR_IGNORED);
     const where = "目录：连上后在网页上每个 bot 的私聊里，点输入框下面「我的电脑」那一行选。";
-    console.log(`配对成功（服务器 ${r.server}）。${where}\n配置存在 ${r.file}（权限 600）。`);
+    if (platformId) { unmarkPlatformStopped(platformId, rootEnv); clearPlatformExitReason(platformId, rootEnv); }
+    console.log(`配对成功（${platformId ? `平台 ${platformId}，` : ""}服务器 ${r.server}）。${where}\n配置存在 ${r.file}（权限 600）。`);
     const how = decideAutostart({ flag: a.autostart, platform, tty: deps.tty });
     let on = how === "on";
-    if (how === "ask") on = await (deps.ask ?? askYesNo)("开机自动连上？以后不用开终端 (Y/n) ", true);
+    if (how === "ask") on = await (deps.ask ?? askYesNo)(platformId ? "开机自动拉起总管（所有平台一起）？以后不用开终端 (Y/n) " : "开机自动连上？以后不用开终端 (Y/n) ", true);
     if (how === "unsupported") console.log(ONLY_MAC + "，这次不设。");
     if (on) {
-      try { await turnAutostartOn(r.file, prog, deps); return; }
-      catch (e) { console.log(`开机自启没设成：${explainError(e)}\n这次先在前台连着（终端窗口别关）。`); }
+      try {
+        if (platformId) await turnSupervisorAutostartOn(prog, deps, rootEnv);
+        else await turnAutostartOn(r.file, prog, deps);
+        return;
+      } catch (e) { console.log(`开机自启没设成：${explainError(e)}\n这次先在前台连着（终端窗口别关）。`); }
     }
     if (how === "ask") console.log(`好的，不设开机自启。以后想开：${prog} autostart on`);
     if (how === "hint") console.log(`想开机自动连上（不用开终端）：运行 ${prog} autostart on`);
-    if (a.start === false) { console.log(`现在运行：${prog} start`); return; }
+    if (a.start === false) { console.log(platformId ? `现在启动总管：${prog} start` : `现在运行：${prog} start`); return; }
+    if (platformId) {
+      console.log("接着启动总管连接各平台……");
+      await runSupervisorForeground(prog, deps, rootEnv);
+      return;
+    }
     console.log("接着连服务器……");
     await runStart(prog, deps);
     return;
   }
-  if (a.cmd === "start") { await runStart(prog, deps); return; }
+  if (a.cmd === "start") {
+    if (platformId) {
+      unmarkPlatformStopped(platformId, rootEnv);
+      clearPlatformExitReason(platformId, rootEnv);
+      const sup = supervisorStatus(rootEnv);
+      if (sup.running) { console.log(`总管在跑（进程 ${sup.pid}），平台 ${platformId} 的停用/退出标记已清除，几秒内会重新拉起。`); return; }
+      await runStart(prog, deps);
+      return;
+    }
+    if (platformMode) { await runSupervisorForeground(prog, deps, rootEnv); return; }
+    await runStart(prog, deps);
+    return;
+  }
+  if (a.cmd === "supervisor") { await runSupervisorForeground(prog, deps, rootEnv); return; }
+  if (a.cmd === "platforms") { printPlatformsStatus(rootEnv); return; }
   if (a.cmd === "stop") {
+    if (platformId) {
+      markPlatformStopped(platformId, rootEnv);
+      const l = await stopPlatformProcess(platformId, rootEnv);
+      console.log(l ? `已停用平台 ${platformId}（进程 ${l.pid}）。总管不会再拉起它；恢复：${prog} start --platform ${platformId}` : `平台 ${platformId} 没在跑（已标记停用，总管不会拉起；恢复：${prog} start --platform ${platformId}）`);
+      return;
+    }
+    if (platformMode) {
+      const stopped = await stopSupervisorAndChildren(rootEnv);
+      console.log(stopped.length ? `已停掉总管/平台子进程（进程 ${stopped.join("、")}）。` : "没有在跑的总管。");
+      return;
+    }
     const l = await stopHolder(configPath());
     if (!l) { console.log("没有在跑的运行器。"); return; }
     console.log(`已停掉（进程 ${l.pid}）。${l.launchd ? `开机自启还开着，下次登录会自己连上；不想要：${prog} autostart off` : ""}`);
@@ -1204,6 +1382,35 @@ export async function main(argv, prog = progName(), deps = {}) {
   }
   if (a.cmd === "autostart") {
     const sub = a.positional[0] ?? "status";
+    if (platformId) throw new Error("autostart 不带 --platform：多平台共用一个总管开机自启；先配对平台再运行 autostart on");
+    if (platformMode) {
+      if (sub === "on") {
+        if (!configuredPlatforms(rootEnv).length) throw new Error(`还没有平台配对。先运行：${prog} pair <配对码>@<服务器地址> --platform <平台标识>`);
+        await turnSupervisorAutostartOn(prog, deps, rootEnv);
+        return;
+      }
+      if (platform !== "darwin" && platform !== "win32") { console.log(ONLY_MAC); return; }
+      if (sub === "off") {
+        const r = platform === "win32"
+          ? await autostartOffSupervisorWindows({ env: rootEnv, schtasks: deps.schtasks })
+          : await autostartOffSupervisor({ env: rootEnv, launchctl: deps.launchctl });
+        await stopSupervisorAndChildren(rootEnv);
+        console.log(r.wasOn ? "已关掉总管开机自启（总管和平台子进程也停了）。" : "本来就没开总管开机自启。");
+        return;
+      }
+      if (sub === "status") {
+        const st = platform === "win32"
+          ? await autostartStatusSupervisorWindows({ env: rootEnv, schtasks: deps.schtasks })
+          : await autostartStatusSupervisor({ env: rootEnv, launchctl: deps.launchctl, platform });
+        const sup = supervisorStatus(rootEnv);
+        const pid = st.pid || sup.pid;
+        const where = st.task ? `计划任务：${st.task}` : `plist：${st.plist}`;
+        console.log(st.installed ? `总管开机自启：开着（${st.loaded || sup.running ? (pid ? `后台在跑，进程 ${pid}` : "已加载，现在没在跑") : "还没加载"}）\n${where}\n日志：${st.log}` : "总管开机自启：没开");
+        for (const p of st.problems) console.log(`注意：${p}`);
+        return;
+      }
+      throw new Error(`autostart 后面只能是 on、off 或 status（${sub} 不认识）`);
+    }
     const file = configPath();
     if (sub === "on") { loadConfig(file); await turnAutostartOn(file, prog, deps); return; }
     if (platform !== "darwin" && platform !== "win32") { console.log(ONLY_MAC); return; }
@@ -1227,6 +1434,28 @@ export async function main(argv, prog = progName(), deps = {}) {
     throw new Error(`autostart 后面只能是 on、off 或 status（${sub} 不认识）`);
   }
   if (a.cmd === "uninstall") {
+    if (platformMode) {
+      await stopSupervisorAndChildren(rootEnv);
+      if (platform === "darwin") await autostartOffSupervisor({ env: rootEnv, launchctl: deps.launchctl }).catch(() => {});
+      if (platform === "win32") await autostartOffSupervisorWindows({ env: rootEnv, schtasks: deps.schtasks }).catch(() => {});
+      const home = runnerHome(rootEnv);
+      const launchDir = process.env.AGENT_RUNNER_LAUNCH_AGENTS || path.join(os.homedir(), "Library", "LaunchAgents");
+      const legacyLeft = (() => { try { return readdirSync(launchDir).some((f) => f.startsWith("com.agenthub.runner") && f !== "com.agenthub.runner.supervisor.plist"); } catch { return false; } })();
+      if (!legacyLeft) {
+        rmSync(path.join(home, "bin"), { recursive: true, force: true });
+        rmSync(path.join(home, "logs"), { recursive: true, force: true });
+      }
+      const ps = configuredPlatforms(rootEnv);
+      let purge = !!a.purge;
+      if (!purge && ps.length && (deps.tty ?? !!(process.stdin.isTTY && process.stdout.isTTY))) {
+        purge = await (deps.ask ?? askYesNo)(`要连 ${ps.length} 个平台的配对信息（令牌）一起删掉吗？删了以后要重新配对 (y/N) `, false);
+      }
+      if (purge) {
+        for (const p of ps) { rmSync(p.configFile, { force: true }); rmSync(platformLockFile(p.id, rootEnv), { force: true }); rmSync(platformStoppedMarker(p.id, rootEnv), { force: true }); }
+      }
+      console.log(`已卸载多平台总管：开机自启关了、总管/平台子进程停了。${purge ? `已删 ${ps.length} 个平台的配置（令牌）；记得在网页「我的电脑」里点「断开」。` : `平台配置留着；连配置一起删：${prog} uninstall --purge`}`);
+      return;
+    }
     const file = configPath();
     if (platform === "darwin") await autostartOff({ configFile: file, launchctl: deps.launchctl }).catch(() => {});
     await stopHolder(file);
@@ -1245,13 +1474,14 @@ export async function main(argv, prog = progName(), deps = {}) {
   }
   if (a.cmd === "set-dir") {
     // @意图#R716(2026-11-02): 不靠弹窗也能设目录（无桌面会话 / 弹不出来时应急），走和网页选目录同一套检查
+    if (!platformId && platformMode) { console.log(`现在是多平台模式，请加 --platform <平台标识>：${prog} set-dir --platform <id> <bot_id> <路径>`); process.exitCode = 1; return; }
     const file = configPath();
     const bot = a.positional[0];
     const dir = a.positional[1];
-    if (!bot || !dir) { console.log(`用法：${prog} set-dir <bot_id> <路径>\n  bot_id 在网页这个 bot 的私聊里、输入框下面「我的电脑」那一行能看到`); process.exitCode = 1; return; }
+    if (!bot || !dir) { console.log(`用法：${prog} set-dir${platformId ? ` --platform ${platformId}` : ""} <bot_id> <路径>\n  bot_id 在网页这个 bot 的私聊里、输入框下面「我的电脑」那一行能看到`); process.exitCode = 1; return; }
     let cfg;
     try { cfg = loadConfig(file); } catch (e) { console.log(e?.message ?? String(e)); process.exitCode = 1; return; }
-    if (!cfg?.token) { console.log(`还没配对：${file} 里没有令牌。先在网页上配对：${prog} pair <配对码>@<服务器地址>`); process.exitCode = 1; return; }
+    if (!cfg?.token) { console.log(`还没配对：${file} 里没有令牌。先在网页上配对：${prog} pair <配对码>@<服务器地址>${platformId ? ` --platform ${platformId}` : ""}`); process.exitCode = 1; return; }
     let real;
     try { real = await checkDir(dir); } catch (e) { console.log(e?.message ?? String(e)); process.exitCode = 1; return; }
     cfg.bot_dirs = { ...botDirsOf(cfg), [bot]: real };
@@ -1260,10 +1490,12 @@ export async function main(argv, prog = progName(), deps = {}) {
     const l = readLock(file);
     const running = l && pidAlive(l.pid);
     console.log(`已设：${bot} → ${real}`);
-    console.log(running ? `运行器正在跑（进程 ${l.pid}），重启后生效：${prog} stop && ${prog} start` : `配置文件：${file}`);
+    console.log(running ? (platformId ? `平台 ${platformId} 正在跑（进程 ${l.pid}），重启这个平台后生效：${prog} stop --platform ${platformId} && ${prog} start --platform ${platformId}` : `运行器正在跑（进程 ${l.pid}），重启后生效：${prog} stop && ${prog} start`) : `配置文件：${file}`);
     return;
   }
   if (a.cmd === "status") {
+    if (platformId) { printPlatformStatus(platformId, { rootEnv }); return; }
+    if (platformMode || listPlatforms(rootEnv).length) { printPlatformsStatus(rootEnv); return; }
     const file = configPath();
     const cfg = loadConfig(file);
     const d = Object.entries(botDirsOf(cfg));

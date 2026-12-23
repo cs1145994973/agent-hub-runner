@@ -82,6 +82,28 @@ npx -y agent-hub-runner@latest browser status  # 看浏览器装没装
 
 仓库开发者（R699）：要让仓库里的源码 `runner/runner.mjs` 直接连测试服、开机自启，用 `agent-hub/scripts/runner-test.sh autostart on|off | start | stop | status | log`（launchd 服务 `com.agenthub.runner.src`，日志 `~/.agent-runner/logs/runner-src.log`，不复制程序，改了代码 `start` 一下就生效）。普通用户不用管这个。
 
+## 多平台：一壳多进程（0.22.0 起，意图-zze7p2）
+
+同一台电脑可以连多个 agent-hub 平台（开发版／自用版／测试站等）。一份安装、一个开机自启（总管），底下按平台标识各起一个独立的单平台运行器子进程，**配置和资料完全不共用**。
+
+- 平台标识：字母或数字开头，最多 40 个字，只能用字母、数字、点、下划线、横线（例如 `dev`、`self`、`buytokenhere`）。
+- 平台目录：`~/.agent-runner/platforms/<平台标识>/`（设了 `AGENT_RUNNER_HOME` 就在它下面）。每个平台自己一份：`config.json`（服务器、设备 id、令牌、bot 目录表、官方套餐登录、搜索配置）、`library/`（共享资料库＋`mcp.json`）、`edits/`、`browser-profiles/`（各 bot 的浏览器登录资料）、`recordings/`、`logs/runner.log`、`config.json.lock`。
+- 浏览器程序本体（`browser/`、`browsers/`，约 500MB）**所有平台共用根目录那一份**，不重复下载；登录资料和录像仍各自平台独立。
+- 配对（不同平台可各连不同服务器，互不拦；同一个平台换服务器仍要 `--replace`）：
+
+  ```bash
+  npx -y agent-hub-runner@latest pair <配对码>@<服务器地址> --platform dev
+  npx -y agent-hub-runner@latest pair <配对码>@<服务器地址> --platform self
+  ```
+
+- 总管（`start`）：存在平台档案时启动总管，扫描 `platforms/*/config.json` 为每个平台各起一个子运行器；某个平台子进程崩溃会退避重启；正常退出（被网页断开／令牌失效／被顶掉）不再拉起，并把原因写进 `platforms/<id>/.exit-reason.json`（`status`／`platforms` 会显示），重新配对或 `start --platform <id>` 清掉原因后恢复；新配对的平台自动拉起；总管停时先停全部子进程，不留孤儿。总管只在「配对身份」（server／device_id／token 等）变化时重启子进程，子运行器自己写 bot 目录、搜索配置、官方套餐令牌不会触发重启。
+- 一个开机自启：`autostart on|off|status` 在平台模式下只装一个总管自启（Mac：`com.agenthub.runner.supervisor`；Windows：一个总管计划任务），不再每个平台各装一个。旧单配置的自启保持原样。
+- 单平台命令：`--platform <id>` 可用于 `pair`、`set-dir`、`browser install|status`、`start`、`stop`、`status`。`stop --platform <id>` 会写 `platforms/<id>/.stopped` 手动停用（总管不会拉起）；`start --platform <id>` 会清掉 `.stopped` 和 `.exit-reason.json`（总管在跑时由它几秒内重新拉起；没有总管时只在前台起这个平台）。`set-dir --platform <id>` 改了目录表后要让这个平台重启才生效（`stop --platform <id>` 再 `start --platform <id>`）。
+- `status`（平台模式）和 `platforms` 列出总管和每个平台：服务器、电脑名、设备 id、是否手动停用／退出原因、在不在跑、版本；不打印令牌。
+- `uninstall` 停总管＋平台子进程＋关总管自启；`--purge` 删各平台的配置（令牌）和锁（资料库、浏览器资料不删）。
+- 自更新：多平台由总管统一管一份版本——任一平台收到升级指令时交给总管，总管统一更新一次，再停全部平台子进程、切新版本、拉起新总管；不会各装各的或出现两个总管。旧单平台的自更新照旧。
+- 旧用法兼容：没有任何 `platforms/*/config.json` 时，不带 `--platform` 的命令完全走原来的单配置逻辑（`~/.agent-runner/config.json` 和老目录）；一旦建了平台档案，不带 `--platform` 的 `start/stop/status/autostart/uninstall` 管的是多平台总管，旧的单配置不再由总管自动拉起（要先停用/迁到平台档案）。
+
 ## 配置文件
 
 - 默认在 `~/.agent-runner/config.json`（权限 600），里面有服务器地址、设备 id、长期令牌、电脑名和每个 bot 的工作目录。别发给别人。
