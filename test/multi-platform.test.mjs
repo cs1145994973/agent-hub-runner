@@ -24,12 +24,12 @@ const until = async (fn, message = "等待超时", rounds = 200) => {
   throw new Error(message);
 };
 const cleanEnv = (home) => {
-  const env = { ...process.env, AGENT_RUNNER_HOME: home };
+  const env = { ...process.env, AGENT_RUNNER_HOME: home, AGENT_RUNNER_LAUNCH_AGENTS: path.join(home, "LaunchAgents") };
   for (const k of ["AGENT_RUNNER_CONFIG", "AGENT_RUNNER_SHARED_HOME", "AGENT_RUNNER_PLATFORM", "AGENT_RUNNER_LAUNCHD", "AGENT_RUNNER_SUPERVISED"]) delete env[k];
   return env;
 };
 const withProcessEnv = async (env, fn) => {
-  const keys = ["AGENT_RUNNER_HOME", "AGENT_RUNNER_CONFIG", "AGENT_RUNNER_SHARED_HOME", "AGENT_RUNNER_PLATFORM", "AGENT_RUNNER_LAUNCHD", "AGENT_RUNNER_SUPERVISED"];
+  const keys = ["AGENT_RUNNER_HOME", "AGENT_RUNNER_CONFIG", "AGENT_RUNNER_SHARED_HOME", "AGENT_RUNNER_PLATFORM", "AGENT_RUNNER_LAUNCHD", "AGENT_RUNNER_SUPERVISED", "AGENT_RUNNER_LAUNCH_AGENTS"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) { if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k]; }
   try { return await fn(); } finally {
@@ -123,8 +123,10 @@ describe("意图-zze7p2 多平台 CLI：pair --platform / set-dir / status / pla
       req.on("data", (d) => { body += String(d); });
       req.on("end", () => {
         pairCalls += 1;
+        const { code } = JSON.parse(body || "{}");
+        const platform = code === "C1" ? "dev" : code === "C2" ? "self" : code === "C3" ? "dev" : undefined;
         res.writeHead(201, { "content-type": "application/json" });
-        res.end(JSON.stringify({ device_id: `dev-${pairCalls}`, token: `tok-${pairCalls}` }));
+        res.end(JSON.stringify({ device_id: `dev-${pairCalls}`, token: `tok-${pairCalls}`, ...(platform ? { platform } : {}) }));
       });
     });
     await new Promise((r) => srv.listen(0, "127.0.0.1", r));
@@ -132,15 +134,15 @@ describe("意图-zze7p2 多平台 CLI：pair --platform / set-dir / status / pla
   });
   after(async () => { await new Promise((r) => srv.close(r)); rmSync(base, { recursive: true, force: true }); });
 
-  it("C1 pair --platform dev：写进 platforms/dev/config.json、带 platform 字段、权限 600、不碰根 config；另一个平台配不同服务器不被拦", async () => {
+  it("C1 pair 按服务器响应 platform 自动建档案：写进 platforms/dev/config.json、带 platform 字段、权限 600、不碰根 config；同平台换服务器仍要 --replace；pair --platform 已不接受", async () => {
     const home = path.join(base, "c1");
     const env = cleanEnv(home);
     const logs = [];
     const orig = console.log; console.log = (...a) => logs.push(a.join(" "));
     try {
       await withProcessEnv(env, async () => {
-        await main(["pair", `C1@${server}`, "--platform", "dev", "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false });
-        await main(["pair", `C2@${server}`, "--platform", "self", "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false });
+        await main(["pair", `C1@${server}`, "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false });
+        await main(["pair", `C2@${server}`, "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false });
       });
     } finally { console.log = orig; }
     const devFile = path.join(home, "platforms", "dev", "config.json");
@@ -150,9 +152,10 @@ describe("意图-zze7p2 多平台 CLI：pair --platform / set-dir / status / pla
     assert.equal(JSON.parse(readFileSync(devFile, "utf8")).server, server);
     assert.equal(JSON.parse(readFileSync(selfFile, "utf8")).platform, "self");
     assert.equal(statSync(devFile).mode & 0o777, 0o600);
-    // 平台已存在时同平台换个服务器仍要 --replace
+    // 平台已存在时同平台换个服务器仍要 --replace（换 localhost 写法=另一服务器地址）
     await withProcessEnv(env, async () => {
-      await assert.rejects(main(["pair", "C3@http://127.0.0.1:9", "--platform", "dev", "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false }), /另一台服务器/);
+      await assert.rejects(main(["pair", `C3@${server.replace("127.0.0.1", "localhost")}`, "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false }), /另一台服务器/);
+      await assert.rejects(main(["pair", `C1@${server}`, "--platform", "dev", "--no-start", "--no-autostart"], "agent-hub-runner", { platform: "linux", tty: false }), /不再接受 --platform/);
     });
   });
 

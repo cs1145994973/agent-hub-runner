@@ -24,10 +24,10 @@ export const platformsRoot = (env = process.env) => path.join(sharedRootHome(env
 export const platformDirFor = (id, env = process.env) => path.join(platformsRoot(env), validatePlatformId(id));
 export const platformConfigFile = (id, env = process.env) => path.join(platformDirFor(id, env), "config.json");
 export const platformLockFile = (id, env = process.env) => `${platformConfigFile(id, env)}.lock`;
-/** 手动停用这个平台（stop --platform 写它；总管看见就不拉；start/pair 清掉）。 */
+/** 手动停用这个平台（stop --platform 写它；总管看见就不拉；start --platform 清掉）。 */
 export const platformStoppedMarker = (id, env = process.env) => path.join(platformDirFor(id, env), ".stopped");
 // @意图-zze7p2(2026-12-23): 子运行器 exit 0（被网页断开／令牌失效／被顶掉）后总管不再拉起，把原因持久化在平台目录；
-//   status/platforms 能显示；start --platform / pair --platform 清掉它，让总管（或前台）重新拉起。
+//   status/platforms 能显示；start --platform 清掉它，让总管（或前台）重新拉起。
 export const platformExitReasonFile = (id, env = process.env) => path.join(platformDirFor(id, env), ".exit-reason.json");
 export function readPlatformExitReason(id, env = process.env) {
   try {

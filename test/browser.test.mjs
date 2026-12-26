@@ -3,13 +3,13 @@
 // 真浏览器那几条要一个已经装好的 home：R729_BROWSER_HOME=<装过 browser install 的 AGENT_RUNNER_HOME>，没设就跳过；
 // 测试只借它的 browser/ 和 browsers/（软链），资料目录都在临时目录里，「有窗口」用 showWindow:false 不真弹窗。
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
-  browserPkgDir, browsersDir, browserStatus, createBrowserManager, headlessUserAgent, installBrowser, MIRROR_DOWNLOAD_HOST, MIRROR_REGISTRY,
+  browserPkgDir, browsersDir, browserStatus, createBrowserManager, disableChromePasswordPrompts, headlessUserAgent, installBrowser, MIRROR_DOWNLOAD_HOST, MIRROR_REGISTRY,
   NOT_INSTALLED, profileDirFor, PW_VERSION, RETRY_TEXT,
 } from "../browser.mjs";
 import { createSession } from "../runner.mjs";
@@ -137,6 +137,52 @@ describe("R729 浏览器：安装和检查（不联网）", () => {
     assert.match(headlessUserAgent(env, "win32"), /Windows NT 10\.0; Win64; x64.*Chrome\/156\.0\.0\.0/);
     assert.match(headlessUserAgent(env, "linux"), /X11; Linux x86_64/);
     for (const p of ["darwin", "win32", "linux"]) assert.doesNotMatch(headlessUserAgent(env, p), /Headless/i);
+  });
+
+  // 2026-12-26: Chrome 的保存密码气泡 / 密码泄露警告会把标签页的输入全挡住（无头模式没人点掉）——启动前写资料目录 Preferences 关掉。
+  it("BR14 disableChromePasswordPrompts：新建资料目录就写好三个开关", () => {
+    const h = tmpHome(); homes.push(h);
+    const dir = path.join(h, "browser-profiles", "bot-x");
+    const file = disableChromePasswordPrompts(dir);
+    const j = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(j.credentials_enable_service, false);
+    assert.equal(j.profile.password_manager_enabled, false);
+    assert.equal(j.profile.password_manager_leak_detection, false);
+  });
+
+  it("BR15 disableChromePasswordPrompts：已有设置保留只并键；坏文件先备份再重写", () => {
+    const h = tmpHome(); homes.push(h);
+    const dir = path.join(h, "browser-profiles", "bot-y");
+    mkdirSync(path.join(dir, "Default"), { recursive: true });
+    const file = path.join(dir, "Default", "Preferences");
+    writeFileSync(file, JSON.stringify({ some_other: 1, credentials_enable_service: true, profile: { name: "keep-me", password_manager_enabled: true } }));
+    disableChromePasswordPrompts(dir);
+    let j = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(j.some_other, 1);
+    assert.equal(j.profile.name, "keep-me");
+    assert.equal(j.credentials_enable_service, false);
+    assert.equal(j.profile.password_manager_enabled, false);
+    assert.equal(j.profile.password_manager_leak_detection, false);
+    writeFileSync(file, "{not json");
+    disableChromePasswordPrompts(dir);
+    j = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(j.profile.password_manager_leak_detection, false);
+    assert.ok(existsSync(`${file}.bak`) || readdirSync(path.dirname(file)).some((n) => n.startsWith("Preferences.bak-")));
+  });
+
+  it("BR16 浏览器启动前会调 disableChromePasswordPrompts（资料目录 Preferences 已写好）", async () => {
+    const h = tmpHome(); homes.push(h); fakeInstall(h);
+    const env = { AGENT_RUNNER_HOME: h };
+    const page = { bringToFront: async () => {}, title: async () => "", url: () => "about:blank" };
+    const ctx = { on() {}, pages: () => [page], newPage: async () => page, close: async () => {} };
+    const pw = { chromium: { launchPersistentContext: async () => ctx } };
+    const m = createBrowserManager({ env, load: () => pw, showWindow: false });
+    try {
+      await m.openHeaded("bot-q");
+      const j = JSON.parse(readFileSync(path.join(profileDirFor("bot-q", env), "Default", "Preferences"), "utf8"));
+      assert.equal(j.profile.password_manager_leak_detection, false);
+      assert.equal(j.credentials_enable_service, false);
+    } finally { await m.closeAll(); }
   });
 });
 

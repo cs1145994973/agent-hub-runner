@@ -4,7 +4,7 @@
 // ~/.agent-runner/browser/ 和 ~/.agent-runner/browsers/，用到时按绝对路径动态加载；没装、版本不对都回大白话。
 // bot 操作时默认后台跑（不显示窗口）；网页上点「打开 bot 的浏览器」时换成有窗口的，bot 和用户共用这个窗口；用户关掉窗口后 bot 下次操作回到后台。
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { runnerHome } from "./autostart.mjs";
@@ -52,6 +52,28 @@ export function profileDirFor(botId, env = process.env) {
 export function recordingsDirFor(botId, env = process.env) {
   profileDirFor(botId, env);
   return path.join(runnerHome(env), "recordings", botId);
+}
+
+// 2026-12-26: Chrome 的「保存密码」气泡和「密码泄露」警告会把整个标签页的输入挡住（无头模式没人点掉它，
+// 登录后过几秒就点什么都点不动）。启动前把资料目录 Default/Preferences 的三个开关关掉：不提示保存密码、不用密码管理器、
+// 不做密码泄露检测。已有设置原样保留，只并这几个键；文件读坏了先留备份再重写。
+export function disableChromePasswordPrompts(dir) {
+  const file = path.join(dir, "Default", "Preferences");
+  let obj = null;
+  try {
+    const raw = readFileSync(file, "utf8");
+    try { obj = JSON.parse(raw); } catch { try { writeFileSync(`${file}.bak-${Date.now()}`, raw); } catch { /* 备份失败也继续重写 */ } }
+  } catch { /* 还没有文件：新建 */ }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) obj = {};
+  obj.credentials_enable_service = false;
+  if (!obj.profile || typeof obj.profile !== "object" || Array.isArray(obj.profile)) obj.profile = {};
+  obj.profile.password_manager_enabled = false;
+  obj.profile.password_manager_leak_detection = false;
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, JSON.stringify(obj));
+  renameSync(tmp, file);
+  return file;
 }
 
 /** 不加载 playwright，只看文件：装没装、版本对不对、Chromium 在不在。 */
@@ -249,6 +271,7 @@ export function createBrowserManager({ env = process.env, log = () => {}, idleMs
     const pw = load();
     const dir = profileDirFor(botId, env);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { disableChromePasswordPrompts(dir); } catch (e) { log(`[${botId}] 写浏览器偏好失败（不影响打开）：${e?.message ?? e}`); }
     let ctx;
     try {
       ctx = await pw.chromium.launchPersistentContext(dir, {

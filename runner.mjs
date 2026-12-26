@@ -38,7 +38,7 @@ import { createMcp, MCP_CAP, MCP_REMOVE_CAP } from "./mcp.mjs"; // @意图-et8xe
 import { autostartOff, autostartOffWindows, autostartOn, autostartOnSupervisor, autostartOnSupervisorWindows, autostartOnWindows, autostartOffSupervisor, autostartOffSupervisorWindows, autostartStatus, autostartStatusSupervisor, autostartStatusSupervisorWindows, autostartStatusWindows, installCopy, integrityOk, logFileFor, ONLY_MAC, otherAutostarts, runnerHome, switchCurrent, truncateLogIfBig } from "./autostart.mjs";
 import { browseDirectory } from "./dir-browse.mjs"; // @意图-yscjnc(2026-12-21): 网页版目录浏览器——只读列目录
 // @意图-zze7p2(2026-12-23): 多平台（king 12-23 16:25 选 B）：platforms/<id>/ 一份平台档案 + 一个总管带多个子运行器。
-import { clearPlatformExitReason, configuredPlatforms, hasConfiguredPlatforms, listPlatforms, platformEnvFor, platformLockFile, platformStoppedMarker, readPlatformExitReason, validatePlatformId } from "./profiles.mjs";
+import { clearPlatformExitReason, configuredPlatforms, hasConfiguredPlatforms, listPlatforms, platformConfigFile, platformEnvFor, platformLockFile, platformStoppedMarker, readPlatformExitReason, validatePlatformId } from "./profiles.mjs";
 import { markPlatformStopped, platformStatuses, runSupervisor, stopPlatformProcess, stopSupervisorAndChildren, supervisorStatus, unmarkPlatformStopped, waitSupervisorHolder } from "./supervisor.mjs";
 
 export const PROTOCOL_VERSION = 4; // R773：remove_binding（软删除 bot 时解除本机目录绑定）；R912：官方套餐登录 / 模型请求转发
@@ -171,6 +171,8 @@ export const NO_DIR = "还没给这个 bot 选目录，请在这个 bot 的私�
 export const PICK_ONLY_MAC = "只支持 Mac 和 Windows：选目录的窗口只在 Mac / Windows 上弹";
 /** R640：pair 带了 --dir 时的提示（不报错，照常配对，目录不用）。 */
 export const PAIR_DIR_IGNORED = "目录请连上后在每个 bot 的私聊里选（--dir 已不用，这次没用它）";
+/** @意图-m6pf6r(2026-12-24): 老服务器（配对响应没平台名）且本机没平台档案时的提示。 */
+export const OLD_SERVER_PLATFORM_HINT = "这台服务器还是旧版（配对响应没带平台名）：先按单平台方式连上，服务器升级后再重新配一次就能用多平台。";
 
 /** 配置里的 bot→目录 对照表。只认 bot_dirs 里值是非空字符串的条目；老格式的单一 dir 直接忽略（所有 bot 都没有目录）。 */
 // @意图#R640(2026-10-27): king 定乙：没有默认目录；老配置的 dir 不迁成任何 bot 的目录
@@ -246,10 +248,25 @@ export function pickDirWindows({ signal, spawn: spawnFn = spawn } = {}) {
 
 // @意图#R639(2026-10-27): 配对时的 --dir 和网页上选的目录走同一套检查
 export async function checkDir(dir) {
-  const real = await fs.realpath(path.resolve(dir)).catch(() => { throw new Error(`工作目录不存在：${dir}`); });
-  if (!statSync(real).isDirectory()) throw new Error(`工作目录不是目录：${dir}`);
+  const real = await fs.realpath(path.resolve(dir)).catch((e) => {
+    // @意图-mnb4pu(2026-12-24): 没权限和不存在分开说人话。
+    if (e && (e.code === "EACCES" || e.code === "EPERM")) throw new Error(`没有权限访问这个目录：${dir}`);
+    throw new Error(`工作目录不存在：${dir}`);
+  });
+  let st;
+  try { st = statSync(real); } catch { throw new Error(`没有权限访问这个目录：${dir}`); }
+  if (!st.isDirectory()) throw new Error(`工作目录不是目录：${dir}`);
   return real;
 }
+
+/** @意图-mnb4pu(2026-12-24): verify_dir 带 root（共享资料库根）时用：两边 checkDir 都 realpath 过了，看目标是否在根以内（含等于）。 */
+export function isInsideDir(target, root) {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** @意图-mnb4pu(2026-12-24): 能力位（hello 的 caps）——verify_dir 支持带 root 的共享目录根边界校验。 */
+export const DIR_ROOT_CAP = "dir_root";
 
 /** 配对：用一次性配对码换长期令牌，存进本地配置。不选目录（连上后在每个 bot 的私聊里选）；带了 dir 不报错、不用，返回 dirIgnored。 */
 // @意图#R640(2026-10-27): 去掉 --dir：带了只提示「目录请连上后在每个 bot 的私聊里选」，照常配对；配置里 bot_dirs 是空表、不再有 dir
@@ -258,11 +275,14 @@ export async function checkDir(dir) {
 // @意图#R636(2026-10-27): 配对码一次性、5 分钟有效（服务器判断）；授权目录先换成真实路径再存
 // @意图#R666(2026-10-29): 配对码可以写成「码@服务器」（code 里带 @ 时拆开，见 parsePairTarget；显式给了 server 就用 server）；15 秒超时；
 // 连不上、服务器回错都翻成大白话（explainNetError / explainPairFailure）；缺码的提示不再写 runner.mjs
-export async function pair({ code, dir, server, name = os.hostname(), timeoutMs = PAIR_TIMEOUT_MS, replace = false, platform: platformId = null }, file = configPath()) {
-  const existing = existsSync(file) ? loadConfig(file) : null;
+// @意图-m6pf6r(2026-12-24): 平台标识改服务器固定值：不用 --platform，读 /devices/pair 响应的 platform 自动建 platforms/<name>/config.json。
+//   响应没 platform = 老服务器：本机无平台档案→旧单配置＋提示；本机已有平台档案→报错先升服务器。
+export async function pair({ code, dir, server, name = os.hostname(), timeoutMs = PAIR_TIMEOUT_MS, replace = false, blockOldServer = false, rootEnv = process.env }, file = null) {
   const target = parsePairTarget(code, server);
-  if (existing?.token && existing.server && existing.server !== target.server && !replace) {
-    throw new Error(`这台电脑已经连着另一台服务器（设备 ${existing.device_id ?? "未知"}，服务器 ${existing.server}）。\n直接运行 ${progName()} start 就能用原来的连接。\n确定换成 ${target.server} 时，再在配对命令最后加上 --replace。`);
+  const givenFile = file;
+  const existingGiven = givenFile !== null && existsSync(givenFile) ? loadConfig(givenFile) : null;
+  if (existingGiven?.token && existingGiven.server && existingGiven.server !== target.server && !replace) {
+    throw new Error(`这台电脑已经连着另一台服务器（设备 ${existingGiven.device_id ?? "未知"}，服务器 ${existingGiven.server}）。\n直接运行 ${progName()} start 就能用原来的连接。\n确定换成 ${target.server} 时，再在配对命令最后加上 --replace。`);
   }
   checkNode();
   const t = parsePairTarget(code, server);
@@ -279,10 +299,18 @@ export async function pair({ code, dir, server, name = os.hostname(), timeoutMs 
   let body = null;
   try { body = JSON.parse(text); } catch { body = null; }
   if (r.status !== 201 || !body || typeof body.token !== "string") throw new Error(explainPairFailure(r.status, body));
+  // @意图-m6pf6r(2026-12-24): 只认服务器在配对响应里给的平台名（不再由用户传 --platform）。
+  const platformName = typeof body.platform === "string" && body.platform.trim() !== "" ? validatePlatformId(body.platform) : null;
+  if (!platformName && blockOldServer) throw new Error("这台电脑已经有平台档案（多平台模式），但这台服务器还是旧版（配对响应没带平台名）：请先升级服务器，再来重新配一次。");
+  const destFile = givenFile ?? (platformName ? platformConfigFile(platformName, rootEnv) : configPath());
+  const existing = givenFile !== null ? existingGiven : (existsSync(destFile) ? loadConfig(destFile) : null);
+  if (existing?.token && existing.server && existing.server !== target.server && !replace) {
+    throw new Error(`这台电脑已经连着另一台服务器（设备 ${existing.device_id ?? "未知"}，服务器 ${existing.server}）。\n直接运行 ${progName()} start 就能用原来的连接。\n确定换成 ${target.server} 时，再在配对命令最后加上 --replace。`);
+  }
   const cfg = { server: t.server, device_id: body.device_id, token: body.token, name, bot_dirs: {} };
-  if (platformId) cfg.platform = validatePlatformId(platformId); // @意图-zze7p2: 多平台档案才写 platform；旧单配置不加字段
-  saveConfig(cfg, file);
-  return { deviceId: body.device_id, file, server: t.server, dirIgnored: dir !== undefined && dir !== null && dir !== "" };
+  if (platformName) cfg.platform = platformName;
+  saveConfig(cfg, destFile);
+  return { deviceId: body.device_id, file: destFile, server: t.server, dirIgnored: dir !== undefined && dir !== null && dir !== "", platform: platformName, oldServer: !platformName };
 }
 
 // @意图-zze7p2(2026-12-23): 总管带起的子运行器收到 self_update 时，不自作主张各装各的：交给总管统一更新一次，
@@ -512,7 +540,9 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
       let res;
       if (hasCloudBrowser()) {
         // @意图-6srgnw(2026-12-17): 云电脑上的浏览器自动化——和用户在「云电脑浏览器」窗口里用的是同一只浏览器/同一份登录态
-        const r = await cloudBrowserMgr().call("bot_run", { bot_id: bot, action, args }, { timeoutMs: action === "open" || action === "tab_new" ? 60_000 : 30_000 });
+        // @意图-ynht6j(2026-12-24): 云电脑录像的 record_stop 要等 ffmpeg 编码（同本机 150 秒）。
+        const timeoutMs = action === "record_stop" ? 150_000 : action === "open" || action === "tab_new" ? 60_000 : 30_000;
+        const r = await cloudBrowserMgr().call("bot_run", { bot_id: bot, action, args }, { timeoutMs });
         const { id: _i, ok: _o, ...rest } = r;
         res = rest;
       } else res = await browserMgr().run(bot, action, args);
@@ -669,6 +699,13 @@ export function createSession(cfg, { log = say, platform = process.platform, pic
       const p = typeof msg.path === "string" ? msg.path.trim() : "";
       if (!p) throw new Error("缺目录路径");
       const real = await checkDir(p);
+      // @意图-mnb4pu(2026-12-24): 带 root（共享资料库根）时只准根以内（两边都 realpath 过，符号链接越界也拦）。
+      const root = typeof msg.root === "string" ? msg.root.trim() : "";
+      if (root) {
+        const realRoot = await checkDir(root);
+        if (!isInsideDir(real, realRoot)) throw new Error(`只能选共享资料库以内的目录（${realRoot}），不能选外面的：${real}`);
+      }
+      try { await fs.access(real, fs.constants.R_OK | fs.constants.X_OK); } catch { throw new Error(`没有权限访问这个目录：${p}`); }
       send({ type: "result", id, ok: true, dir: real });
     } catch (e) {
       send({ type: "result", id, ok: false, error: e?.message ?? String(e) });
@@ -829,7 +866,7 @@ export function startRunner(cfg, { log = say, retryMs = 2000, platform = process
         if (ws !== sock) return;
         send(sock, { type: "hello", version: PROTOCOL_VERSION, device_id: cfg.device_id, token: cfg.token, bot_dirs: session.botDirs, library_dir: libraryDir(),
           name: cfg.name ?? os.hostname(), os: `${process.platform} ${os.release()}`, runner_version: RUNNER_VERSION, autostart: background, autostart_version: autostartVersion, browser: browserInfo(), search: searchConfigStatus(cfg.search), official: session.officialStatus(), resume: true,
-          caps: [MCP_CAP, MCP_REMOVE_CAP], mcp_servers: session.mcpServerNames() }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本；@意图-et8xeu：caps 能力位与 MCP 服务端名字
+          caps: [MCP_CAP, MCP_REMOVE_CAP, DIR_ROOT_CAP], mcp_servers: session.mcpServerNames() }); // R912：official 只报登录了哪几家；R957：resume 告知服务器本运行器支持断线续传；@意图-zmke5s 自启副本版本；@意图-et8xeu：caps 能力位与 MCP 服务端名字
       });
       beat = setInterval(() => send(sock, { type: "ping", browser: browserInfo(), mcp_servers: session.mcpServerNames() }), HEARTBEAT_MS); // @意图-et8xeu：心跳也报一次名字
     });
@@ -1195,8 +1232,8 @@ const usage = (prog) => `用法：
   ${prog} pair <配对码>@<服务器地址> [--no-start] [--autostart | --no-autostart]
     （网页上「我的电脑」里复制的就是这一条；配完直接连上，Mac 上会问要不要开机自动连上；--no-start 只配对不连）
     （老写法 ${prog} pair <配对码> --server <地址> 也能用）
-  ${prog} pair <配对码>@<服务器地址> --platform <平台标识> [--no-start] [--replace]
-    多平台：每一份平台档案配一个平台（platforms/<标识>/），彼此不共用配置和资料；不同平台可各连不同服务器
+  ${prog} pair <配对码>@<服务器地址> [--no-start] [--replace]
+    多平台：平台标识由服务器在配对时自动给（platforms/<标识>/），不用自己填；不同平台可各连不同服务器
   ${prog} start [--platform <平台标识>]   平台档案存在时起总管（带起所有平台子进程）；不存在的旧单配置仍照旧连服务器
   ${prog} stop [--platform <平台标识>]    停总管及全部平台子进程（带 --platform 只停用那一个平台）
   ${prog} status [--platform <平台标识>]  看配置、各 bot 的目录、在不在跑、开机自启（多平台看总管和各平台）
@@ -1215,7 +1252,7 @@ function printPlatformsStatus(rootEnv = process.env) {
   const sup = rep.supervisor;
   console.log(`总管：${sup.running ? `在跑（进程 ${sup.pid}${sup.version ? `，版本 ${sup.version}` : ""}）` : "没在跑"}`);
   if (!rep.platforms.length) {
-    console.log("还没有平台档案。配对：agent-hub-runner pair <配对码>@<地址> --platform <平台标识>（例如 dev）");
+    console.log("还没有平台档案。配对：agent-hub-runner pair <配对码>@<地址>（平台标识由服务器给）");
     return rep;
   }
   for (const p of rep.platforms) {
@@ -1241,7 +1278,7 @@ function printPlatformStatus(id, ctx) {
   const running = !!(l && pidAlive(l.pid));
   const nowText = stopped ? "已手动停用（start --platform 恢复）" : running ? `在跑（进程 ${l.pid}${l.launchd ? "，总管带起" : ""}）` : exitReason ? `已退出：${exitReason.message ?? "子进程正常退出，需重新配对或 start --platform 恢复"}` : "没在跑";
   if (!cfg) {
-    console.log(`平台 ${id}：还没配对（${file}）。配对：${progName()} pair <配对码>@<服务器地址> --platform ${id}`);
+    console.log(`平台 ${id}：还没配对（${file}）。配对：${progName()} pair <配对码>@<服务器地址>`);
     return;
   }
   console.log(`平台：${id}\n服务器：${cfg.server}\n设备：${cfg.device_id}\n运行器版本：${RUNNER_VERSION}\n现在：${nowText}\n配置文件：${file}`);
@@ -1295,6 +1332,7 @@ async function runSupervisorForeground(prog, deps = {}, env = process.env) {
 export async function main(argv, prog = progName(), deps = {}) {
   checkNode();
   const a = parseArgs(argv);
+  if (a.cmd === "pair" && a.platform !== undefined) throw new Error("pair 不再接受 --platform：平台标识由服务器在配对时自动确定，请直接运行网页上给的配对命令（不带 --platform）。");
   const rootEnv = { ...process.env };
   const platformId = a.platform !== undefined ? validatePlatformId(a.platform) : null;
   if (platformId) {
@@ -1320,26 +1358,28 @@ async function runCli(a, prog, deps = {}, ctx = {}) {
   const rootEnv = ctx.rootEnv ?? process.env;
   const platformMode = ctx.platformMode === true;
   if (a.cmd === "pair") {
-    const r = await pair({ code: a.positional[0], dir: a.dir, server: a.server, name: a.name ?? os.hostname(), replace: a.replace === true, platform: platformId });
+    const r = await pair({ code: a.positional[0], dir: a.dir, server: a.server, name: a.name ?? os.hostname(), replace: a.replace === true, blockOldServer: platformMode, rootEnv });
     if (r.dirIgnored) console.log(PAIR_DIR_IGNORED);
     const where = "目录：连上后在网页上每个 bot 的私聊里，点输入框下面「我的电脑」那一行选。";
-    if (platformId) { unmarkPlatformStopped(platformId, rootEnv); clearPlatformExitReason(platformId, rootEnv); }
-    console.log(`配对成功（${platformId ? `平台 ${platformId}，` : ""}服务器 ${r.server}）。${where}\n配置存在 ${r.file}（权限 600）。`);
+    const pairedPlatform = r.platform ?? null;
+    if (pairedPlatform) { unmarkPlatformStopped(pairedPlatform, rootEnv); clearPlatformExitReason(pairedPlatform, rootEnv); }
+    console.log(`配对成功（${pairedPlatform ? `平台 ${pairedPlatform}，` : ""}服务器 ${r.server}）。${where}\n配置存在 ${r.file}（权限 600）。`);
+    if (r.oldServer) console.log(OLD_SERVER_PLATFORM_HINT);
     const how = decideAutostart({ flag: a.autostart, platform, tty: deps.tty });
     let on = how === "on";
-    if (how === "ask") on = await (deps.ask ?? askYesNo)(platformId ? "开机自动拉起总管（所有平台一起）？以后不用开终端 (Y/n) " : "开机自动连上？以后不用开终端 (Y/n) ", true);
+    if (how === "ask") on = await (deps.ask ?? askYesNo)(pairedPlatform ? "开机自动拉起总管（所有平台一起）？以后不用开终端 (Y/n) " : "开机自动连上？以后不用开终端 (Y/n) ", true);
     if (how === "unsupported") console.log(ONLY_MAC + "，这次不设。");
     if (on) {
       try {
-        if (platformId) await turnSupervisorAutostartOn(prog, deps, rootEnv);
+        if (pairedPlatform) await turnSupervisorAutostartOn(prog, deps, rootEnv);
         else await turnAutostartOn(r.file, prog, deps);
         return;
       } catch (e) { console.log(`开机自启没设成：${explainError(e)}\n这次先在前台连着（终端窗口别关）。`); }
     }
     if (how === "ask") console.log(`好的，不设开机自启。以后想开：${prog} autostart on`);
     if (how === "hint") console.log(`想开机自动连上（不用开终端）：运行 ${prog} autostart on`);
-    if (a.start === false) { console.log(platformId ? `现在启动总管：${prog} start` : `现在运行：${prog} start`); return; }
-    if (platformId) {
+    if (a.start === false) { console.log(pairedPlatform ? `现在启动总管：${prog} start` : `现在运行：${prog} start`); return; }
+    if (pairedPlatform) {
       console.log("接着启动总管连接各平台……");
       await runSupervisorForeground(prog, deps, rootEnv);
       return;
@@ -1385,7 +1425,7 @@ async function runCli(a, prog, deps = {}, ctx = {}) {
     if (platformId) throw new Error("autostart 不带 --platform：多平台共用一个总管开机自启；先配对平台再运行 autostart on");
     if (platformMode) {
       if (sub === "on") {
-        if (!configuredPlatforms(rootEnv).length) throw new Error(`还没有平台配对。先运行：${prog} pair <配对码>@<服务器地址> --platform <平台标识>`);
+        if (!configuredPlatforms(rootEnv).length) throw new Error(`还没有平台配对。先运行：${prog} pair <配对码>@<服务器地址>`);
         await turnSupervisorAutostartOn(prog, deps, rootEnv);
         return;
       }
@@ -1481,7 +1521,7 @@ async function runCli(a, prog, deps = {}, ctx = {}) {
     if (!bot || !dir) { console.log(`用法：${prog} set-dir${platformId ? ` --platform ${platformId}` : ""} <bot_id> <路径>\n  bot_id 在网页这个 bot 的私聊里、输入框下面「我的电脑」那一行能看到`); process.exitCode = 1; return; }
     let cfg;
     try { cfg = loadConfig(file); } catch (e) { console.log(e?.message ?? String(e)); process.exitCode = 1; return; }
-    if (!cfg?.token) { console.log(`还没配对：${file} 里没有令牌。先在网页上配对：${prog} pair <配对码>@<服务器地址>${platformId ? ` --platform ${platformId}` : ""}`); process.exitCode = 1; return; }
+    if (!cfg?.token) { console.log(`还没配对：${file} 里没有令牌。先在网页上配对：${prog} pair <配对码>@<服务器地址>（平台名服务器自动给，不用带 --platform）`); process.exitCode = 1; return; }
     let real;
     try { real = await checkDir(dir); } catch (e) { console.log(e?.message ?? String(e)); process.exitCode = 1; return; }
     cfg.bot_dirs = { ...botDirsOf(cfg), [bot]: real };

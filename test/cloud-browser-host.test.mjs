@@ -1,7 +1,7 @@
 // @意图-6srgnw(2026-12-17): 云电脑浏览器宿主（cloud-pc/guest/browser-host.mjs）真 Chromium 冒烟。
 // 需要本机装过 bot 浏览器（R729_BROWSER_HOME=<装过 browser install 的 AGENT_RUNNER_HOME>）；没设就跳过。
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +17,7 @@ describe("云电脑浏览器宿主（真 Chromium，headless 代替 Xvfb）", { 
   const tmp = mkdtempSync(path.join(os.tmpdir(), "cb-host-"));
   const pwDir = path.join(tmp, "pw");
   const dataDir = path.join(tmp, "data");
+  const recordingsDir = path.join(tmp, "recordings");
   const socketPath = path.join(tmp, "host.sock");
   let createBrowserHost;
   let host;
@@ -46,7 +47,7 @@ describe("云电脑浏览器宿主（真 Chromium，headless 代替 Xvfb）", { 
     });
     await new Promise((r) => http.listen(0, "127.0.0.1", r));
     base = `http://127.0.0.1:${http.address().port}`;
-    host = createBrowserHost({ socketPath, pwDir, dataDir, headless: true, idleMs: 300, frameIntervalMs: 10, log: () => {} });
+    host = createBrowserHost({ socketPath, pwDir, dataDir, recordingsDir, headless: true, idleMs: 300, frameIntervalMs: 10, log: () => {} });
     handle = await host.start();
     client = createCloudBrowserClient({ socketPath });
     client.onEvent((e) => events.push(e));
@@ -126,5 +127,22 @@ describe("云电脑浏览器宿主（真 Chromium，headless 代替 Xvfb）", { 
     const n = events.length;
     await waitFor(() => events.slice(n).some((e) => e.event === "closed"), 5000);
     assert.equal(host._state.ctx, null);
+  });
+
+  it("CBH6 录像：record_start 默认按 bot 分目录；record_stop 出 MP4；录制中切标签被拒；重复 stop 幂等", async () => {
+    const html = encodeURIComponent("<title>anim</title><style>@keyframes spin{to{transform:rotate(360deg)}}#x{width:80px;height:80px;background:#e11;animation:spin 1s linear infinite}</style><body style='margin:0;background:#123'><div id=x></div></body>");
+    await client.call("bot_run", { bot_id: "bot-rec", action: "open", args: { url: `data:text/html,${html}`, view: "elements" } });
+    const started = await client.call("bot_run", { bot_id: "bot-rec", action: "record_start", args: { fps: 5, max_seconds: 8 } });
+    assert.equal(started.ok, true);
+    assert.match(started.path, /bot-rec[\\/].*\.mp4$/);
+    await new Promise((r) => setTimeout(r, 700));
+    await assert.rejects(client.call("bot_run", { bot_id: "bot-rec", action: "tab", args: { index: 0 } }), /正在录制当前标签页/);
+    const stopped = await client.call("bot_run", { bot_id: "bot-rec", action: "record_stop", args: {} });
+    assert.equal(stopped.ok, true);
+    assert.equal(stopped.path, started.path);
+    assert.ok(statSync(stopped.path).size > 1000);
+    const again = await client.call("bot_run", { bot_id: "bot-rec", action: "record_stop", args: {} });
+    assert.equal(again.path, started.path);
+    await client.call("bot_run", { action: "close", args: {} });
   });
 });
