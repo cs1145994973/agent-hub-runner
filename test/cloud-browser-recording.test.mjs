@@ -1,11 +1,13 @@
 // @意图-ynht6j(2026-12-24): 云电脑浏览器宿主录像动作单测（不依赖真 Chromium/ffmpeg）。
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
+// 公开仓 agent-hub-runner 只同步 agent-hub/runner，没有同仓的 cloud-pc/：文件不在就整组跳过（同 cloud-browser-host.test.mjs 先例）
 const hostModule = new URL("../../cloud-pc/guest/browser-host.mjs", import.meta.url);
+const skip = !existsSync(hostModule);
 const tmpDirs = [];
 afterEach(() => { while (tmpDirs.length) { try { rmSync(tmpDirs.pop(), { recursive: true, force: true }); } catch { /* ignore */ } } });
 
@@ -58,7 +60,7 @@ async function makeHost() {
   return { host, dir, recordingsDir, starts, instances, page, ctx };
 }
 
-describe("云电脑浏览器宿主录像", () => {
+describe("云电脑浏览器宿主录像", { skip }, () => {
   it("CR1 record_start 默认按 bot 分目录、默认 10fps/60s；record_stop 重复幂等；录制中禁切标签页", async () => {
     const { host, recordingsDir, starts, instances } = await makeHost();
     const started = await host.handle("bot_run", { bot_id: "bot-a", action: "record_start", args: {} });
