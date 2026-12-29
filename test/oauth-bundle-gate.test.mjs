@@ -70,3 +70,37 @@ test("pi-ai 版本和锁定的不一样：不加 --accept 直接停", { skip: !h
     assert.equal(existsSync(path.join(dir, "x.mjs")), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// @意图-w5h4zv(2026-12-29): 公共/自用两种打包——默认只出公共四家（无 Google）；--with-google（或 HUB_OAUTH_WITH_GOOGLE=1）额外生成本地 Google 附加文件；
+// --check --with-google 能核它和当前 pi 源码是否一致，被改过就红。
+test("公共/自用两种打包：默认不生成 Google 附加文件；--with-google 与 env 开关生成；--with-google --check 能查出被改过", { skip: !hasTools || !existsSync(path.join(HUB, "server/node_modules/@earendil-works/pi-coding-agent/dist/core/client-identity.js")) }, async () => {
+  const { main, GOOGLE_OUT_FILE } = await import(pathToFileURL(SCRIPT).href);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oauth-modes-"));
+  const origLog = console.log; console.log = () => {};
+  try {
+    const lock = JSON.parse(readFileSync(path.join(HUB, "release/oauth-bundle.lock.json"), "utf8"));
+    const lockFile = path.join(dir, "lock.json");
+    writeFileSync(lockFile, JSON.stringify(lock));
+    const outFile = path.join(dir, "oauth.bundle.mjs");
+    const googleOut = path.join(dir, "oauth.google.mjs");
+    const opts = { lockFile, outFile, verify: () => true, verifyGoogle: () => true };
+    assert.equal(await main([], opts), 0);
+    assert.equal(existsSync(outFile), true);
+    assert.equal(existsSync(googleOut), false, "默认公共打包不应生成 Google 附加文件");
+    assert.equal(existsSync(GOOGLE_OUT_FILE), false, "默认公共打包不能写 runner/oauth.google.mjs");
+    // --with-google：生成自用附加文件
+    assert.equal(await main(["--with-google", "--google-out", googleOut], opts), 0);
+    assert.equal(existsSync(googleOut), true);
+    const good = readFileSync(googleOut, "utf8");
+    assert.match(good, /googleAiUltraOAuth/);
+    assert.equal(await main(["--with-google", "--google-out", googleOut, "--check"], opts), 0);
+    // 被改过 → --check 失败
+    writeFileSync(googleOut, `${good}\n// tampered\n`);
+    const origErr = console.error; console.error = () => {};
+    try { assert.equal(await main(["--with-google", "--google-out", googleOut, "--check"], opts), 1); } finally { console.error = origErr; }
+    // 环境变量等价于 --with-google
+    const googleOut2 = path.join(dir, "oauth.google.env.mjs");
+    assert.equal(await main([], { ...opts, googleOutFile: googleOut2, env: { HUB_OAUTH_WITH_GOOGLE: "1" } }), 0);
+    assert.equal(existsSync(googleOut2), true);
+  } finally { console.log = origLog; rmSync(dir, { recursive: true, force: true }); }
+});

@@ -186,6 +186,7 @@ await withTabRecorder({ output: "game.mp4", audio: true }, async ({ page, start 
 - 电脑不在线时 bot 用不了这台电脑的官方套餐（「电脑不在线，用不了这个套餐」），**不会**改用别的电脑或别的 key。运行器低于 0.12.0 没有当前这套官方套餐能力，网页会提示升级。
 - 退出：网页点「退出」，运行器删掉本机令牌。
 - 登录代码来自 pi-ai 1.6.0（MIT，© Mario Zechner），打包成 `oauth.bundle.mjs` 随包发布，运行器仍然没有第三方依赖。
+- **Google AI Ultra 登录只给自用本地包（意图-w5h4zv）**：公开 npm 包 / 公开仓的 `oauth.bundle.mjs` 只有上面四家，不带 Google 客户端；自用环境打包时在 `agent-hub/` 跑 `node release/oauth-bundle.mjs --with-google --google-out <自用运行器目录>/oauth.google.mjs`（或环境变量 `HUB_OAUTH_WITH_GOOGLE=1`）生成同目录的 `oauth.google.mjs` 附加文件，运行器检测到它才会登记 `google-ai-ultra`（默认关，服务器配了 `HUB_GOOGLE_AI_ULTRA=1` 才显示）。这份附加文件不进 git、不进公开仓/npm。
 - **风险**：用官方订阅套餐跑 bot 可能触发对方的账号风控（限流、封号等），后果由你自己承担。
 
 ## 跑命令的收尾（0.20.0 起）

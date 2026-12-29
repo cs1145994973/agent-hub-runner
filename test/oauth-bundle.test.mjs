@@ -1,5 +1,6 @@
 // @意图#R912(2026-11-20): 打包出来的 oauth.bundle.mjs 发布前的验证：用本机假 OAuth 服务器把四家（Kimi、Grok/xAI、GitHub Copilot、Codex）
 // 的登录、换令牌、刷新、出错各跑一遍（不连真官方、不花钱）；release/oauth-bundle.mjs 打包后跑它，不过不准发布。OAUTH_BUNDLE_FILE 可指定要验的文件。
+// @意图-w5h4zv(2026-12-29): 公共包只含四家、不带 Google（Google 客户端与 googleAiUltraOAuth 只在自用本地的 oauth.google.mjs，见 oauth-google-bundle.test.mjs）。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -26,7 +27,7 @@ before(async () => {
       seen.push({ host, path: p, method: req.method, body, auth: req.headers.authorization });
       const h = routes[`${host} ${p}`];
       const r = h ? h(new URLSearchParams(body), req) : { status: 404, json: { error: "not_found" } };
-      res.writeHead(r.status ?? 200, { "content-type": "application/json" });
+      res.writeHead(r.status ?? 200, { "content-type": "application/json", ...(r.headers ?? {}) });
       res.end(JSON.stringify(r.json ?? {}));
     });
   });
@@ -54,13 +55,21 @@ function interaction(answers = {}) {
 }
 const jwt = (payload) => `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64")}.sig`;
 
-test("产物头写了来源版本、输入文件合并 sha256 和 MIT 声明；只导出四家", async () => {
+test("产物头写了来源版本、输入文件合并 sha256 和 MIT 声明；只导出公共四家、不含 Google 客户端", async () => {
   const { readFileSync } = await import("node:fs");
-  const head = readFileSync(FILE, "utf8").split("\n").slice(0, 4).join("\n");
+  const src = readFileSync(FILE, "utf8");
+  const head = src.split("\n").slice(0, 4).join("\n");
   assert.match(head, /@earendil-works\/pi-ai@\d+\.\d+\.\d+/);
   assert.match(head, /合并 sha256=[0-9a-f]{64}/);
   assert.match(head, /MIT License/);
   assert.deepEqual(Object.keys(B).sort(), ["githubCopilotOAuth", "kimiCodingOAuth", "openaiCodexOAuth", "xaiOAuth"]);
+  // @意图-w5h4zv(2026-12-29): 公共包绝不能带 Google 登录或其 pi 客户端凭据
+  assert.equal(/googleAiUltraOAuth|oauth2\.googleapis\.com|client-identity/.test(src), false);
+  const clientFile = path.join(here, "../../server/node_modules/@earendil-works/pi-coding-agent/dist/core/client-identity.js");
+  if (existsSync(clientFile)) {
+    const c = (await import(pathToFileURL(clientFile).href)).PI_GOOGLE_AI_ULTRA_CLIENT;
+    for (const v of [c?.clientId, c?.clientSecret]) if (typeof v === "string" && v.length >= 8) assert.equal(src.includes(v), false, "公共包不能含 Google 客户端值");
+  }
 });
 
 test("Kimi：设备码登录（先 pending 再成功）、刷新换新令牌、刷新被拒报 unauthorized", async () => {

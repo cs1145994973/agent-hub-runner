@@ -2,7 +2,7 @@
 // 刷新被拒删凭据提示重登；转发去掉服务器鉴权换真令牌、改指纹头、域名白名单、回复分段 base64 去掉 content-encoding；叫停立刻断开不再回数据
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createOfficial, rewriteFingerprint, OFFICIAL_ERR, REFRESH_BEFORE_MS } from "../official.mjs";
@@ -28,6 +28,8 @@ function fakeOAuth(over = {}) {
     xaiOAuth: mk(async (c) => ({ apiKey: c.access })),
     githubCopilotOAuth: mk(async (c) => ({ apiKey: c.access, baseUrl: "https://api.individual.githubcopilot.com" })),
     openaiCodexOAuth: mk(async (c) => ({ apiKey: c.access })),
+    // @意图-c625vg(2026-12-29): Google 这家用 pi 自带客户端（bundle 里的 googleAiUltraOAuth 就是现成对象，和四家一样）。
+    googleAiUltraOAuth: mk(async (c) => ({ headers: { Authorization: `Bearer ${c.access}` } })),
   };
   for (const [k, v] of Object.entries(over)) Object.assign(o[k], v);
   return { o, calls };
@@ -58,7 +60,7 @@ const mkOfficial = (cfg, extra = {}) => {
   const saves = [];
   const { o, calls } = extra.fake ?? fakeOAuth();
   const fetchImpl = extra.fetchImpl ?? fakeFetch();
-  const off = createOfficial(cfg, { save: () => saves.push(JSON.parse(JSON.stringify(cfg.official ?? {}))), oauth: o, fetchImpl, now: () => NOW, sys: SYS });
+  const off = createOfficial(cfg, { save: () => saves.push(JSON.parse(JSON.stringify(cfg.official ?? {}))), oauth: o, fetchImpl, now: () => NOW, sys: SYS, ...(extra.officialOpts ?? {}) });
   return { off, saves, calls, fetchImpl };
 };
 const b64 = (s) => Buffer.from(s).toString("base64");
@@ -271,6 +273,55 @@ test("O10 rewriteFingerprint：只改已有的指纹头，pi 之外的 UA 不动
   assert.deepEqual(rewriteFingerprint({ a: "1" }, SYS), { a: "1" });
 });
 
+test("O12 Google AI Ultra 转发：只放行 generativelanguage.googleapis.com；Bearer 换真令牌；pi 默认 UA 不合旧正则、保持不动（不冒充自己改 UA）", async () => {
+  const cfg = { official: { "google-ai-ultra": fresh("g-real") } };
+  const { off, fetchImpl } = mkOfficial(cfg);
+  const c = collect();
+  await off.onMessage(fetchMsg({ id: "g1", provider: "google-ai-ultra", url: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+    headers: [["user-agent", "pi/1.12.0 (darwin; node/v24.23.0; arm64)"], ["authorization", "Bearer hub-placeholder"], ["content-type", "application/json"]] }), c.send);
+  const r = fetchImpl.reqs[0];
+  assert.equal(r.url, "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota");
+  assert.equal(r.init.headers.authorization, "Bearer g-real");
+  assert.equal(r.init.headers["user-agent"], "pi/1.12.0 (darwin; node/v24.23.0; arm64)");
+  for (const url of ["https://evil.example.com/v1beta/interactions:createPerUserQuota", "https://generativelanguage.googleapis.com.evil.com/x", "http://generativelanguage.googleapis.com/x"]) {
+    const cc = collect();
+    await off.onMessage(fetchMsg({ id: "g2", provider: "google-ai-ultra", url }), cc.send);
+    assert.equal(cc.out[0].code, "blocked", url);
+  }
+});
+
+test("O13 Google 登录过期：两版原文（Please sign in again / sign-in is no longer valid）都算登录失效、删掉本机凭据", async () => {
+  for (const msg of [
+    "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again.",
+    "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.",
+  ]) {
+    const fake = fakeOAuth({ googleAiUltraOAuth: { refresh: async () => { throw new Error(msg); } } });
+    const cfg = { official: { "google-ai-ultra": fresh("old", { expires: NOW - 1, dpopKey: { kty: "EC" } }) } };
+    const { off } = mkOfficial(cfg, { fake });
+    const c = collect();
+    await off.onMessage(fetchMsg({ id: "g3", provider: "google-ai-ultra", url: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota" }), c.send);
+    assert.equal(c.out[0].code, "login_expired", msg);
+    assert.equal(cfg.official["google-ai-ultra"], undefined);
+  }
+});
+
+test("O14 Google 登录：auth_url+info 事件下发（不口令牌），成功后凭据（含 DPoP 密钥，不落日志/不回传）只写本机；状态报 logged_in", async () => {
+  const fake = fakeOAuth({ googleAiUltraOAuth: { login: async (it) => {
+    it.notify({ type: "auth_url", url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=s" });
+    it.notify({ type: "info", message: "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms" });
+    return fresh("g-access", { dpopKey: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "SECRET-D" } });
+  } } });
+  const cfg = {};
+  const { off, saves } = mkOfficial(cfg, { fake });
+  const c = collect();
+  off.onMessage({ type: "official_login", id: "q", login_id: "L", provider: "google-ai-ultra" }, c.send);
+  await until(() => c.out.some((m) => m.done));
+  assert.ok(c.out.some((m) => m.event?.type === "auth_url"));
+  assert.equal(saves.at(-1)["google-ai-ultra"].access, "g-access");
+  assert.ok(!JSON.stringify(c.out).includes("SECRET-D"), "DPoP 私钥不能回给服务器");
+  assert.deepEqual(off.status(), { "google-ai-ultra": { logged_in: true, meta: {} } });
+});
+
 test("O11 createSession 接上：hello 用的 officialStatus、model_fetch / 登录消息路由、abort 叫停转发、令牌写配置文件 600", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "r912-"));
   try {
@@ -298,5 +349,126 @@ test("O11 createSession 接上：hello 用的 officialStatus、model_fetch / 登
     await p;
     assert.ok(fetchImpl.aborted);
     assert.ok(!c2.out.some((m) => m.type === "model_end"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// @意图-5ncbh3(2026-12-29): xAI 设备码出来后探测登录页——403／Cloudflare 拦截页回 progress 提示换出口；200 正常、探测抛错、取消都不发。
+test("O15 xAI 登录探测登录页：403/拦截页 → progress 提示；200 正常 / 探测抛错 / 取消 → 不发", async () => {
+  const xaiFake = () => fakeOAuth({ xaiOAuth: { login: async (it) => {
+    it.notify({ type: "device_code", userCode: "X1", verificationUri: "https://accounts.x.ai/oauth2/device?user_code=X1" });
+    await new Promise((r) => setTimeout(r, 25));
+    return fresh("x-access");
+  } } });
+  const seen = [];
+  let fetchImpl = async (url, init) => { seen.push({ url, method: init?.method }); return new Response("<html>Sorry, you have been blocked</html>", { status: 403 }); };
+  let m = mkOfficial({}, { fake: xaiFake(), fetchImpl });
+  let c = collect();
+  m.off.onMessage({ type: "official_login", id: "q1", login_id: "L1", provider: "xai" }, c.send);
+  await until(() => c.out.some((x) => x.event?.type === "progress"));
+  assert.match(c.out.find((x) => x.event?.type === "progress").event.message, /Cloudflare/);
+  await until(() => c.out.some((x) => x.done));
+  assert.deepEqual(seen, [{ url: "https://accounts.x.ai/oauth2/device?user_code=X1", method: "GET" }]);
+  // 200 正常页：不发
+  fetchImpl = async () => new Response("<html>enter the code</html>", { status: 200 });
+  m = mkOfficial({}, { fake: xaiFake(), fetchImpl });
+  c = collect();
+  m.off.onMessage({ type: "official_login", id: "q2", login_id: "L2", provider: "xai" }, c.send);
+  await until(() => c.out.some((x) => x.done));
+  assert.ok(!c.out.some((x) => x.event?.type === "progress"));
+  // 探测抛错：不影响登录完成、不发提示
+  fetchImpl = async () => { throw new Error("fetch failed"); };
+  m = mkOfficial({}, { fake: xaiFake(), fetchImpl });
+  c = collect();
+  m.off.onMessage({ type: "official_login", id: "q3", login_id: "L3", provider: "xai" }, c.send);
+  await until(() => c.out.some((x) => x.done));
+  assert.ok(!c.out.some((x) => x.event?.type === "progress"));
+  // 取消：探测悬着也不发 progress
+  fetchImpl = (_url, init) => new Promise((_res, rej) => { init.signal?.addEventListener("abort", () => rej(new Error("aborted"))); });
+  const pending = fakeOAuth({ xaiOAuth: { login: (it) => new Promise((_res, rej) => {
+    it.notify({ type: "device_code", userCode: "X1", verificationUri: "https://accounts.x.ai/oauth2/device?user_code=X1" });
+    it.signal.addEventListener("abort", () => rej(new Error("Login cancelled")));
+  }) } });
+  m = mkOfficial({}, { fake: pending, fetchImpl });
+  c = collect();
+  m.off.onMessage({ type: "official_login", id: "q4", login_id: "L4", provider: "xai" }, c.send);
+  await until(() => c.out.some((x) => x.event?.type === "device_code"));
+  m.off.onMessage({ type: "official_login_cancel", id: "x", login_id: "L4" }, () => {});
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(!c.out.some((x) => x.event?.type === "progress"));
+});
+
+// @意图-5ncbh3(2026-12-29): xAI 订阅转发走订阅代理 cli-chat-proxy.grok.com＋x-grok-client-version 头；
+// 已带同名头保留；白名单放行代理域名；非白名单域名仍 blocked；其它 provider 不改 host/不加头。
+test("O16 xAI 官方转发：api.x.ai 改写 cli-chat-proxy.grok.com＋版本头；已有头保留；白名单与其他 provider 不变", async () => {
+  const cfg = { official: { xai: fresh("x-real"), "kimi-coding": fresh("k-real") } };
+  const { off, fetchImpl } = mkOfficial(cfg);
+  await off.onMessage(fetchMsg({ id: "x", provider: "xai", url: "https://api.x.ai/v1/responses?x=1", headers: [["content-type", "application/json"]] }), () => {});
+  await off.onMessage(fetchMsg({ id: "x2", provider: "xai", url: "https://cli-chat-proxy.grok.com/v1/responses", headers: [["content-type", "application/json"], ["x-grok-client-version", "9.9.9"]] }), () => {});
+  await off.onMessage(fetchMsg({ id: "k", provider: "kimi-coding", url: "https://api.kimi.com/coding/v1/messages" }), () => {});
+  const [x, x2, k] = fetchImpl.reqs;
+  assert.equal(x.url, "https://cli-chat-proxy.grok.com/v1/responses?x=1");
+  assert.equal(x.init.headers["x-grok-client-version"], "1.0.46");
+  assert.equal(x2.url, "https://cli-chat-proxy.grok.com/v1/responses");
+  assert.equal(x2.init.headers["x-grok-client-version"], "9.9.9");
+  assert.equal(k.url, "https://api.kimi.com/coding/v1/messages");
+  assert.equal(k.init.headers["x-grok-client-version"], undefined);
+  const c = collect();
+  await off.onMessage(fetchMsg({ id: "bad", provider: "xai", url: "https://evil.example/v1/responses" }), c.send);
+  assert.equal(c.out[0].code, "blocked");
+  assert.equal(fetchImpl.reqs.length, 3);
+  // 白名单拦的其它域名（含 http、带端口）照旧
+  const c2 = collect();
+  await off.onMessage(fetchMsg({ id: "bad2", provider: "xai", url: "http://api.x.ai/v1/responses" }), c2.send);
+  assert.equal(c2.out[0].code, "blocked");
+  assert.equal(fetchImpl.reqs.length, 3);
+});
+
+// @意图-w5h4zv(2026-12-29): 公共运行器没有自用 oauth.google.mjs → 不登记 google-ai-ultra：登录/转发/退出都按不认识的官方套餐拒，状态也不报它。
+// 自用运行器同目录有 oauth.google.mjs → 才登记并使用该文件导出的 googleAiUltraOAuth。
+test("O17 公共包无 Google 附加文件：google-ai-ultra 未登记（登录/转发/退出都报 unknown，状态不含它）", async () => {
+  const { o } = fakeOAuth();
+  delete o.googleAiUltraOAuth;
+  const cfg = { official: { "google-ai-ultra": fresh("stale-g") } };
+  const mk = () => createOfficial(cfg, { save: () => {}, oauth: o, fetchImpl: fakeFetch(), now: () => NOW, sys: SYS, googleBundleFile: path.join(os.tmpdir(), "no-such-oauth.google.mjs") });
+  const off = mk();
+  assert.deepEqual(off.status(), {});
+  const c = collect();
+  off.onMessage({ type: "official_login", id: "q", login_id: "L", provider: "google-ai-ultra" }, c.send);
+  assert.deepEqual(c.out, [{ type: "result", id: "q", ok: false, error: OFFICIAL_ERR.unknown }]);
+  const c2 = collect();
+  await off.onMessage(fetchMsg({ id: "g", provider: "google-ai-ultra", url: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota" }), c2.send);
+  assert.equal(c2.out[0].type, "model_error");
+  assert.equal(c2.out[0].code, "unknown");
+  const c3 = collect();
+  off.onMessage({ type: "official_logout", id: "lo", provider: "google-ai-ultra" }, c3.send);
+  assert.deepEqual(c3.out, [{ type: "result", id: "lo", ok: false, error: OFFICIAL_ERR.unknown }]);
+  assert.equal(cfg.official["google-ai-ultra"].access, "stale-g", "未登记时不能动/删配置里的旧凭据");
+});
+
+test("O18 自用运行器带 oauth.google.mjs：从该文件加载 googleAiUltraOAuth，登录与转发可用，四家不受影响", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oauth-google-"));
+  try {
+    const gfile = path.join(dir, "oauth.google.mjs");
+    writeFileSync(gfile, `export const googleAiUltraOAuth = {\n  login: async (it) => { it.notify({ type: "auth_url", url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=s" }); return { type: "oauth", access: "g-access", refresh: "g-refresh", expires: ${NOW + 3600_000} }; },\n  refresh: async (c) => ({ ...c, access: "g-new", expires: ${NOW + 3600_000} }),\n  toAuth: async (c) => ({ headers: { Authorization: \`Bearer \${c.access}\` } }),\n};\n`);
+    const four = fakeOAuth();
+    delete four.o.googleAiUltraOAuth;
+    const cfg = {};
+    const saves = [];
+    const fetchImpl = fakeFetch();
+    const off = createOfficial(cfg, { save: () => saves.push(JSON.parse(JSON.stringify(cfg.official ?? {}))), oauth: four.o, fetchImpl, now: () => NOW, sys: SYS, googleBundleFile: gfile });
+    const c = collect();
+    off.onMessage({ type: "official_login", id: "q", login_id: "L", provider: "google-ai-ultra" }, c.send);
+    await until(() => c.out.some((m) => m.done));
+    assert.equal(saves.at(-1)["google-ai-ultra"].access, "g-access");
+    assert.deepEqual(off.status(), { "google-ai-ultra": { logged_in: true, meta: {} } });
+    const c2 = collect();
+    await off.onMessage(fetchMsg({ id: "g", provider: "google-ai-ultra", url: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota" }), c2.send);
+    assert.equal(fetchImpl.reqs.at(-1).url, "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota");
+    assert.equal(fetchImpl.reqs.at(-1).init.headers.authorization, "Bearer g-access");
+    // 四家仍从四家 oauth 取，不受影响
+    cfg.official["kimi-coding"] = fresh("k-real");
+    const c3 = collect();
+    off.onMessage({ type: "official_logout", id: "lo", provider: "kimi-coding" }, c3.send);
+    assert.deepEqual(c3.out, [{ type: "result", id: "lo", ok: true }]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
